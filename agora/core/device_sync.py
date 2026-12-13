@@ -6,8 +6,10 @@ import base64
 import ctypes
 import hashlib
 import json
+import os
 import shutil
 import string
+import sys
 import tempfile
 import urllib.request
 from dataclasses import dataclass
@@ -27,37 +29,72 @@ class EReaderDevice:
     free_mb: int
 
 
+def _classify_ereader_mount(label: str, root: Path) -> EReaderDevice | None:
+    try:
+        usage = shutil.disk_usage(root)
+        free_mb = int(usage.free // (1024 * 1024))
+        if (root / "documents").is_dir() and ((root / "system").is_dir() or (root / "audible").is_dir()):
+            return EReaderDevice(label, "Kindle", root / "documents", free_mb)
+        if (root / ".kobo").is_dir():
+            target = root / "Books"
+            target.mkdir(exist_ok=True)
+            return EReaderDevice(label, "Kobo", target, free_mb)
+        if (root / "Books").is_dir():
+            return EReaderDevice(label, "E-Reader (Boox / PocketBook)", root / "Books", free_mb)
+        if (root / "documents").is_dir():
+            return EReaderDevice(label, "E-Reader USB", root / "documents", free_mb)
+        return EReaderDevice(label, "Unidad USB Extraíble", root, free_mb)
+    except OSError:
+        return None
+
+
 def detect_ereader_drives() -> list[EReaderDevice]:
-    """Scan Windows removable drives to detect connected Kindle, Kobo, PocketBook, or Boox readers."""
+    """Detect connected Kindle, Kobo, PocketBook, or Boox e-readers on Windows, macOS, and Linux."""
     devices: list[EReaderDevice] = []
-    GetDriveTypeW = ctypes.windll.kernel32.GetDriveTypeW
-    DRIVE_REMOVABLE = 2
 
-    for letter in string.ascii_uppercase:
-        root = Path(f"{letter}:\\")
-        if letter in ("A", "B", "C") or not root.exists():
-            continue
-        try:
-            dtype = GetDriveTypeW(str(root))
-            if dtype != DRIVE_REMOVABLE:
+    if sys.platform == "win32":
+        GetDriveTypeW = ctypes.windll.kernel32.GetDriveTypeW
+        DRIVE_REMOVABLE = 2
+        for letter in string.ascii_uppercase:
+            root = Path(f"{letter}:\\")
+            if letter in ("A", "B", "C") or not root.exists():
                 continue
-            usage = shutil.disk_usage(root)
-            free_mb = int(usage.free // (1024 * 1024))
+            try:
+                if GetDriveTypeW(str(root)) != DRIVE_REMOVABLE:
+                    continue
+                dev = _classify_ereader_mount(letter, root)
+                if dev:
+                    devices.append(dev)
+            except OSError:
+                continue
+        return devices
 
-            if (root / "documents").is_dir() and ((root / "system").is_dir() or (root / "audible").is_dir()):
-                devices.append(EReaderDevice(letter, "Kindle", root / "documents", free_mb))
-            elif (root / ".kobo").is_dir():
-                target = root / "Books"
-                target.mkdir(exist_ok=True)
-                devices.append(EReaderDevice(letter, "Kobo", target, free_mb))
-            elif (root / "Books").is_dir():
-                devices.append(EReaderDevice(letter, "E-Reader (Boox / PocketBook)", root / "Books", free_mb))
-            elif (root / "documents").is_dir():
-                devices.append(EReaderDevice(letter, "E-Reader USB", root / "documents", free_mb))
-            else:
-                devices.append(EReaderDevice(letter, "Unidad USB Extraíble", root, free_mb))
-        except OSError:
+    if sys.platform == "darwin":
+        vols = Path("/Volumes")
+        if vols.is_dir():
+            for child in vols.iterdir():
+                if not child.is_dir() or child.is_symlink() or child.name.startswith("."):
+                    continue
+                if child.name.lower() in ("macintosh hd", "macintosh hd - data", "recovery"):
+                    continue
+                dev = _classify_ereader_mount(child.name, child)
+                if dev:
+                    devices.append(dev)
+        return devices
+
+    # Linux (/media/$USER, /run/media/$USER, /mnt)
+    user = os.environ.get("USER", "")
+    roots = [Path("/media") / user, Path("/run/media") / user, Path("/mnt")]
+    seen: set[Path] = set()
+    for base in roots:
+        if not base.is_dir():
             continue
+        for child in base.iterdir():
+            if child.is_dir() and child not in seen and not child.name.startswith("."):
+                seen.add(child)
+                dev = _classify_ereader_mount(child.name, child)
+                if dev:
+                    devices.append(dev)
     return devices
 
 

@@ -5,19 +5,28 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sys
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
 
 def get_app_data_dir() -> Path:
-    """Return persistent user data directory on Windows (with portable fallback)."""
+    """Return persistent user data directory on Windows, macOS, or Linux (with portable fallback)."""
     override = os.environ.get("AGORA_DATA_DIR", "").strip()
     candidates = []
     if override:
         candidates.append(Path(override))
-    base = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
-    candidates.append(base / "AgoraDeLetrasUltimate")
+
+    if sys.platform == "win32":
+        base = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
+        candidates.append(base / "AgoraDeLetrasUltimate")
+    elif sys.platform == "darwin":
+        candidates.append(Path.home() / "Library" / "Application Support" / "AgoraDeLetrasUltimate")
+    else:
+        xdg = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
+        candidates.append(xdg / "AgoraDeLetrasUltimate")
+
     candidates.append(Path(__file__).resolve().parent.parent.parent / "data")
 
     for data_dir in candidates:
@@ -33,12 +42,21 @@ def get_app_data_dir() -> Path:
 
 
 def detect_calibre_converter() -> str:
-    """Auto-detect Calibre's ebook-convert.exe if installed on Windows."""
-    candidates = [
-        shutil.which("ebook-convert"),
-        r"C:\Program Files\Calibre2\ebook-convert.exe",
-        r"C:\Program Files (x86)\Calibre2\ebook-convert.exe",
-    ]
+    """Auto-detect Calibre's ebook-convert binary across Windows, macOS, and Linux."""
+    candidates: list[str | None] = [shutil.which("ebook-convert")]
+    if sys.platform == "win32":
+        candidates.extend([
+            r"C:\Program Files\Calibre2\ebook-convert.exe",
+            r"C:\Program Files (x86)\Calibre2\ebook-convert.exe",
+        ])
+    elif sys.platform == "darwin":
+        candidates.extend([
+            "/Applications/calibre.app/Contents/MacOS/ebook-convert",
+            str(Path.home() / "Applications" / "calibre.app" / "Contents" / "MacOS" / "ebook-convert"),
+        ])
+    else:
+        candidates.extend(["/usr/bin/ebook-convert", "/opt/calibre/ebook-convert"])
+
     for cand in candidates:
         if cand and Path(cand).is_file():
             return str(cand)
@@ -46,26 +64,43 @@ def detect_calibre_converter() -> str:
 
 
 def detect_archive_tool() -> str:
-    """Auto-detect external RAR/7z extraction tool (WinRAR, UnRAR, 7-Zip, bsdtar)."""
-    candidates = [
-        r"C:\Program Files\WinRAR\UnRAR.exe",
-        r"C:\Program Files (x86)\WinRAR\UnRAR.exe",
-        r"C:\Program Files\7-Zip\7z.exe",
-        r"C:\Program Files (x86)\7-Zip\7z.exe",
-        shutil.which("unrar"),
-        shutil.which("7z"),
-        r"C:\Windows\System32\tar.exe",
-    ]
+    """Auto-detect external RAR/7z extraction tool across Windows, macOS, and Linux."""
+    candidates: list[str | None] = [shutil.which("unrar"), shutil.which("7z"), shutil.which("bsdtar")]
+    if sys.platform == "win32":
+        candidates.extend([
+            r"C:\Program Files\WinRAR\UnRAR.exe",
+            r"C:\Program Files (x86)\WinRAR\UnRAR.exe",
+            r"C:\Program Files\7-Zip\7z.exe",
+            r"C:\Program Files (x86)\7-Zip\7z.exe",
+            r"C:\Windows\System32\tar.exe",
+        ])
+    elif sys.platform == "darwin":
+        candidates.extend([
+            "/opt/homebrew/bin/unrar",
+            "/usr/local/bin/unrar",
+            "/opt/homebrew/bin/7z",
+            "/usr/bin/tar",
+        ])
+    else:
+        candidates.extend(["/usr/bin/unrar", "/usr/bin/7z", "/usr/bin/bsdtar", "/usr/bin/tar"])
+
     for cand in candidates:
         if cand and Path(cand).is_file():
             return str(cand)
     return ""
 
 
+_DEFAULT_UI_FONT = (
+    "Segoe UI"
+    if sys.platform == "win32"
+    else ("SF Pro Text" if sys.platform == "darwin" else "DejaVu Sans")
+)
+
+
 DEFAULT_SETTINGS: dict[str, Any] = {
     # --- Appearance & UI ---
     "ui_theme": "agora_dark",             # agora_dark | paper_light | sepia | amoled | eink
-    "ui_font_family": "Segoe UI",
+    "ui_font_family": _DEFAULT_UI_FONT,
     "ui_font_size": 10,
     "library_view_mode": "grid",          # grid | table
     "cover_size": "comfortable",          # compact | comfortable | large

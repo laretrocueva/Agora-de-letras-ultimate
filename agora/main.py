@@ -68,7 +68,7 @@ def run_app(argv: list[str] | None = None) -> int:
     app.setApplicationName(APP_NAME)
     app.setOrganizationName("Design by Plodi")
 
-    ico_path = ensure_windows_ico()
+    ico_path = ensure_windows_ico() if sys.platform == "win32" else (ASSETS_DIR / "agora_logo.png")
     if ico_path.is_file():
         app.setWindowIcon(QIcon(str(ico_path)))
 

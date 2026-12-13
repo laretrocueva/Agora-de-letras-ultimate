@@ -1,6 +1,6 @@
-# Ágora de Letras Ultimate v2.0 (Windows)
+# Ágora de Letras Ultimate v2.0 (Windows · macOS · Linux)
 
-> **Biblioteca universal y lector profesional para PC estilo Calibre — Edición v2.0 Ultimate.**  
+> **Biblioteca universal y lector profesional para escritorio estilo Calibre — Edición v2.0 Ultimate.**  
 > **Design by Plodi** · 100% local, sin duplicar tus archivos y conectado directamente con **Ágora de Letras Android**.
 
 ---
@@ -34,12 +34,24 @@
 
 ---
 
-## Instalación rápida para usuarios (Windows 10 / 11 · 64 bits)
+## Instalación rápida para usuarios (Windows · macOS · Linux)
 
-1. Descarga el archivo **`AgoraDeLetrasUltimate-v2.0.0-Setup.exe`** desde la sección **Releases** de este repositorio de GitHub.
-2. Haz doble clic en el instalador *(si Windows SmartScreen muestra un aviso por ser software independiente sin firma comercial, pulsa **Más información → Ejecutar de todas formas**)*.
-3. Sigue el asistente en español: elige si deseas acceso directo en el Escritorio y asociar formatos `.epub` / `.cbr` / `.cbz`.
-4. ¡Listo! Abre **Ágora de Letras Ultimate**, pulsa **`📂 Carpeta`** (o **`🏛️ Calibre`**) y disfruta sin duplicar tus archivos.
+Descarga el instalador para tu sistema desde la sección **[Releases](https://github.com/laretrocueva/Agora-de-letras-ultimate/releases/latest)**:
+
+### 🪟 Windows (10 / 11 · 64 bits)
+1. Descarga **`AgoraDeLetrasUltimate-v2.0.0-Setup.exe`** y ejecútalo.
+2. Si Windows SmartScreen muestra un aviso por software independiente, pulsa **Más información → Ejecutar de todas formas**.
+
+### 🍎 macOS (Apple Silicon M1 / M2 / M3 / M4)
+1. Descarga **`AgoraDeLetrasUltimate-v2.0.0-macOS-AppleSilicon.dmg`**, ábrelo y arrastra **Ágora de Letras Ultimate** a la carpeta **Aplicaciones**.
+2. La primera vez, si macOS Gatekeeper indica desarrollador no verificado, haz **clic derecho → Abrir** (o en *Ajustes del Sistema → Privacidad y Seguridad → Abrir igualmente*).
+
+### 🐧 Linux (x86_64)
+- **Ubuntu / Debian / Linux Mint / Pop!_OS:** descarga **`AgoraDeLetrasUltimate-v2.0.0-Linux-x86_64.deb`** e instala con:
+  ```bash
+  sudo apt install ./AgoraDeLetrasUltimate-v2.0.0-Linux-x86_64.deb
+  ```
+- **Fedora / Arch / openSUSE / cualquier distro:** descarga **`AgoraDeLetrasUltimate-v2.0.0-Linux-x86_64.tar.gz`**, descomprímelo y ejecuta `./install_desktop_entry.sh` (o abre `./AgoraDeLetrasUltimate`).
 
 ---
 

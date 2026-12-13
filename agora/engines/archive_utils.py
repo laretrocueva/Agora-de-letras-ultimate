@@ -74,13 +74,18 @@ def _find_rar_extractor(preferred_tool: str = "") -> tuple[str, str]:
             candidates.append(("bsdtar", preferred_tool))
 
     candidates.extend([
+        ("unrar", shutil.which("unrar")),
+        ("7z", shutil.which("7z")),
+        ("bsdtar", shutil.which("bsdtar")),
         ("unrar", r"C:\Program Files\WinRAR\UnRAR.exe"),
         ("unrar", r"C:\Program Files (x86)\WinRAR\UnRAR.exe"),
-        ("unrar", shutil.which("unrar")),
+        ("unrar", "/opt/homebrew/bin/unrar"),
+        ("unrar", "/usr/local/bin/unrar"),
         ("7z", r"C:\Program Files\7-Zip\7z.exe"),
         ("7z", r"C:\Program Files (x86)\7-Zip\7z.exe"),
-        ("7z", shutil.which("7z")),
+        ("7z", "/opt/homebrew/bin/7z"),
         ("bsdtar", r"C:\Windows\System32\tar.exe"),
+        ("bsdtar", "/usr/bin/tar"),
     ])
 
     for kind, exe in candidates:

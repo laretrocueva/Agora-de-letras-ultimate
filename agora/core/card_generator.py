@@ -12,14 +12,31 @@ from ..version import ASSETS_DIR
 
 
 def _load_font(candidates: list[str], size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-    win_fonts = Path(r"C:\Windows\Fonts")
-    for name in candidates:
-        fp = win_fonts / name
-        if fp.is_file():
-            try:
-                return ImageFont.truetype(str(fp), size=size)
-            except Exception:
-                continue
+    font_dirs = [
+        Path(r"C:\Windows\Fonts"),
+        Path("/System/Library/Fonts/Supplemental"),
+        Path("/System/Library/Fonts"),
+        Path("/Library/Fonts"),
+        Path("/usr/share/fonts/truetype/dejavu"),
+        Path("/usr/share/fonts/truetype/liberation"),
+        Path("/usr/share/fonts/truetype/freefont"),
+        Path("/usr/share/fonts/TTF"),
+    ]
+    extra_fallbacks = [
+        "Georgia.ttf", "Georgia Bold.ttf", "Georgia Italic.ttf",
+        "DejaVuSerif-Bold.ttf", "DejaVuSerif.ttf", "DejaVuSans.ttf",
+        "LiberationSerif-Regular.ttf", "LiberationSans-Regular.ttf",
+    ]
+    for fdir in font_dirs:
+        if not fdir.is_dir():
+            continue
+        for name in candidates + extra_fallbacks:
+            fp = fdir / name
+            if fp.is_file():
+                try:
+                    return ImageFont.truetype(str(fp), size=size)
+                except Exception:
+                    continue
     return ImageFont.load_default()
 
 

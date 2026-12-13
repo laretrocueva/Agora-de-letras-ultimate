@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -613,7 +614,7 @@ class LibraryWidget(QWidget):
         act_fav = menu.addAction("★  Quitar de favoritos" if book.get("is_favorite") else "☆  Añadir a favoritos")
         act_fin = menu.addAction("✓  Marcar como no terminado" if book.get("is_finished") else "✓  Marcar como terminado")
         menu.addSeparator()
-        act_loc = menu.addAction("📁  Mostrar archivo en Explorador de Windows")
+        act_loc = menu.addAction("📁  Mostrar archivo en la carpeta del sistema")
         act_del = menu.addAction("🗑  Quitar de la biblioteca (no borra el archivo)")
 
         chosen = menu.exec(global_pos)
@@ -630,7 +631,13 @@ class LibraryWidget(QWidget):
         elif chosen == act_loc:
             fp = book.get("file_path", "")
             if fp and os.path.exists(fp):
-                subprocess.Popen(["explorer", "/select,", str(Path(fp).resolve())])
+                resolved = Path(fp).resolve()
+                if sys.platform == "win32":
+                    subprocess.Popen(["explorer", "/select,", str(resolved)])
+                elif sys.platform == "darwin":
+                    subprocess.Popen(["open", "-R", str(resolved)])
+                else:
+                    subprocess.Popen(["xdg-open", str(resolved.parent)])
         elif chosen == act_del:
             self.book_delete_requested.emit(book_id)
 

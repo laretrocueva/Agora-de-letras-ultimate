@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import shutil
 import subprocess
+import sys
 import tempfile
 import wave
 from pathlib import Path
@@ -193,33 +195,62 @@ class _TtsSynthWorker(QThread):
             except Exception:
                 pass  # Graceful automatic fallback to 100% offline Windows SAPI5!
 
-        # 100% Offline Windows SAPI5 fallback
+        # 100% Offline Native OS TTS fallback (Windows SAPI5 / macOS say / Linux espeak-ng)
         try:
             wav_out = self.out_path.with_suffix(".wav")
             txt_file = self.out_path.with_suffix(".txt")
             txt_file.write_text(clean, encoding="utf-8")
-            sapi_rate = max(-6, min(6, int(round((self.rate - 1.0) * 6))))
-            ps = (
-                "Add-Type -AssemblyName System.Speech; "
-                "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-                f"$s.Rate = {sapi_rate}; "
-                f'$s.SetOutputToWaveFile("{wav_out}"); '
-                f'$t = Get-Content -Raw -Encoding UTF8 "{txt_file}"; '
-                "$s.Speak($t); "
-                "$s.Dispose()"
-            )
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            res = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps],
-                capture_output=True,
-                creationflags=creationflags,
-                timeout=90,
-            )
-            txt_file.unlink(missing_ok=True)
-            if res.returncode == 0 and wav_out.is_file():
-                self.ready.emit(str(wav_out))
-                return
-            self.failed.emit("No se pudo sintetizar audio TTS (ni Edge Neural ni Windows SAPI5).")
+
+            if sys.platform == "win32":
+                sapi_rate = max(-6, min(6, int(round((self.rate - 1.0) * 6))))
+                ps = (
+                    "Add-Type -AssemblyName System.Speech; "
+                    "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+                    f"$s.Rate = {sapi_rate}; "
+                    f'$s.SetOutputToWaveFile("{wav_out}"); '
+                    f'$t = Get-Content -Raw -Encoding UTF8 "{txt_file}"; '
+                    "$s.Speak($t); "
+                    "$s.Dispose()"
+                )
+                res = subprocess.run(
+                    ["powershell", "-NoProfile", "-Command", ps],
+                    capture_output=True,
+                    creationflags=creationflags,
+                    timeout=90,
+                )
+                txt_file.unlink(missing_ok=True)
+                if res.returncode == 0 and wav_out.is_file():
+                    self.ready.emit(str(wav_out))
+                    return
+            elif sys.platform == "darwin":
+                aiff_out = self.out_path.with_suffix(".aiff")
+                wpm = max(110, min(360, int(round(185 * self.rate))))
+                res = subprocess.run(
+                    ["say", "-r", str(wpm), "-o", str(aiff_out), "-f", str(txt_file)],
+                    capture_output=True,
+                    timeout=90,
+                )
+                txt_file.unlink(missing_ok=True)
+                if res.returncode == 0 and aiff_out.is_file():
+                    self.ready.emit(str(aiff_out))
+                    return
+            else:
+                espeak = shutil.which("espeak-ng") or shutil.which("espeak")
+                if espeak:
+                    wpm = max(100, min(320, int(round(165 * self.rate))))
+                    res = subprocess.run(
+                        [espeak, "-v", "es", "-s", str(wpm), "-w", str(wav_out), "-f", str(txt_file)],
+                        capture_output=True,
+                        timeout=90,
+                    )
+                    txt_file.unlink(missing_ok=True)
+                    if res.returncode == 0 and wav_out.is_file():
+                        self.ready.emit(str(wav_out))
+                        return
+                txt_file.unlink(missing_ok=True)
+
+            self.failed.emit("No se pudo sintetizar audio TTS (revisa tu conexión o instala espeak-ng en Linux).")
         except Exception as exc:
             self.failed.emit(f"Error TTS: {exc}")
 

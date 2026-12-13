@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import urllib.request
 from dataclasses import dataclass
 
@@ -49,9 +50,14 @@ def check_github_updates(timeout: int = 8) -> UpdateInfo | None:
         latest_clean = tag.lstrip("vV")
         has_upd = _parse_ver(latest_clean) > _parse_ver(APP_VERSION)
         dl_url = str(data.get("html_url", ""))
+        preferred_exts = (
+            (".exe",)
+            if sys.platform == "win32"
+            else ((".dmg",) if sys.platform == "darwin" else (".deb", ".tar.gz", ".appimage"))
+        )
         for asset in data.get("assets", []):
             name = str(asset.get("name", "")).lower()
-            if name.endswith(".exe"):
+            if any(name.endswith(ext) for ext in preferred_exts):
                 dl_url = str(asset.get("browser_download_url", dl_url))
                 break
         return UpdateInfo(
