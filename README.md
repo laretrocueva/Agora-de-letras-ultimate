@@ -35,7 +35,7 @@
 
 ## Instalación rápida para usuarios (Windows 10 / 11 · 64 bits)
 
-1. Descarga el archivo **`AgoraDeLetrasUltimate-v1.0.0-Setup.exe`** desde la sección **Releases** de este repositorio de GitHub.
+1. Descarga el archivo **`AgoraDeLetrasUltimate-v1.0.1-Setup.exe`** desde la sección **Releases** de este repositorio de GitHub.
 2. Haz doble clic en el instalador *(si Windows SmartScreen muestra un aviso porque es software independiente sin firma comercial, pulsa **Más información → Ejecutar de todas formas**)*.
 3. Sigue el asistente en español: elige si deseas acceso directo en el Escritorio y asociar formatos `.epub` / `.cbr` / `.cbz`.
 4. ¡Listo! Abre **Ágora de Letras Ultimate**, pulsa **`📂 Carpeta`** (o **`🏛️ Calibre`**) y disfruta sin duplicar tus archivos.
@@ -53,7 +53,7 @@
    ```powershell
    .\.venv\Scripts\python.exe run_agora.py
    ```
-3. Genera el ejecutable independiente `.exe` y el instalador **`releases\AgoraDeLetrasUltimate-v1.0.0-Setup.exe`** en un solo paso (requiere [Inno Setup 6](https://jrsoftware.org/isinfo.php)):
+3. Genera el ejecutable independiente `.exe` y el instalador **`releases\AgoraDeLetrasUltimate-v1.0.1-Setup.exe`** en un solo paso (requiere [Inno Setup 6](https://jrsoftware.org/isinfo.php)):
    ```powershell
    .\build_installer.ps1
    ```
