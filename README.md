@@ -1,7 +1,19 @@
-# Ágora de Letras Ultimate v2.0 (Windows · macOS · Linux)
+<div align="center">
 
-> **Biblioteca universal y lector profesional para escritorio estilo Calibre — Edición v2.0 Ultimate.**  
-> **Design by Plodi** · 100% local, sin duplicar tus archivos y conectado directamente con **Ágora de Letras Android**.
+# Ágora de Letras Ultimate — Biblioteca Universal & Lector Editorial Desktop
+
+**Biblioteca universal y lector profesional para Windows, macOS y Linux estilo Calibre — Design by Plodi · 100 % local, sin duplicar archivos y conectado con Android.**
+
+[![Releases](https://img.shields.io/github/v/release/laretrocueva/Agora-de-letras-ultimate?style=for-the-badge&color=00E5FF)](https://github.com/laretrocueva/Agora-de-letras-ultimate/releases/latest)
+[![Windows](https://img.shields.io/badge/Windows-Setup%20EXE-0078D6?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/laretrocueva/Agora-de-letras-ultimate/releases/latest)
+[![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon%20DMG-111111?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/laretrocueva/Agora-de-letras-ultimate/releases/latest)
+[![Linux](https://img.shields.io/badge/Linux-DEB%20%2F%20TAR.GZ-FCC624?style=for-the-badge&logo=linux&logoColor=black)](https://github.com/laretrocueva/Agora-de-letras-ultimate/releases/latest)
+[![Formats](https://img.shields.io/badge/Formatos-EPUB%20%C2%B7%20PDF%20%C2%B7%20CBZ%20%C2%B7%20CBR%20%C2%B7%20AZW3-F59E0B?style=for-the-badge)](https://github.com/laretrocueva/Agora-de-letras-ultimate)
+[![License](https://img.shields.io/badge/License-Open%20Source-FF3D9A?style=for-the-badge)](LICENSE)
+
+[**Descargar Última Release (Windows EXE + macOS DMG + Linux DEB / TAR.GZ)**](https://github.com/laretrocueva/Agora-de-letras-ultimate/releases/latest) · [**Versión Android (Móvil · Tablet · E-Ink)**](https://github.com/laretrocueva/Agora-de-Letras/releases/latest)
+
+</div>
 
 ---
 
