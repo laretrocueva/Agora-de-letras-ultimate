@@ -28,7 +28,8 @@ from PySide6.QtWidgets import (
 )
 
 from ..core.database import LibraryDatabase
-from ..core.scanner import copy_cover_file
+from ..core.metadata_fetcher import download_image_bytes, search_online_metadata
+from ..core.scanner import copy_cover_file, save_cover_image
 from ..core.settings import SettingsManager
 from ..engines.factory import convert_document_calibre
 
@@ -74,6 +75,12 @@ class MetadataDialog(QDialog):
         btn_pick_cover = QPushButton("Cambiar portada…")
         btn_pick_cover.clicked.connect(self._pick_cover)
         cover_col.addWidget(btn_pick_cover)
+
+        btn_fetch_online = QPushButton("🌐 Descargar HD online")
+        btn_fetch_online.setObjectName("PrimaryButton")
+        btn_fetch_online.setToolTip("Busca metadatos y portada HD en Google Books y OpenLibrary")
+        btn_fetch_online.clicked.connect(self._fetch_online_metadata)
+        cover_col.addWidget(btn_fetch_online)
 
         btn_clear_cover = QPushButton("Quitar portada")
         btn_clear_cover.clicked.connect(self._clear_cover)
@@ -222,6 +229,51 @@ class MetadataDialog(QDialog):
     def _clear_cover(self) -> None:
         self.new_cover_path = ""
         self._refresh_cover_preview()
+
+    def _fetch_online_metadata(self) -> None:
+        from PySide6.QtWidgets import QInputDialog
+
+        query_title = self.ed_title.text().strip()
+        query_author = self.ed_author.text().strip()
+        isbn, ok = QInputDialog.getText(
+            self,
+            "Buscar metadatos y portada HD online",
+            "Introduce un ISBN opcional (o déjalo vacío para buscar por Título y Autor):",
+        )
+        if not ok:
+            return
+        cands = search_online_metadata(title=query_title, author=query_author, isbn=isbn.strip(), max_results=6)
+        if not cands:
+            QMessageBox.information(self, "Sin resultados", "No se encontraron coincidencias en Google Books ni OpenLibrary.")
+            return
+        labels = [f"[{c.source}] {c.title} — {c.author or 'Autor desconocido'}" for c in cands]
+        chosen_lbl, ok2 = QInputDialog.getItem(self, "Elige la edición correcta", "Resultados encontrados:", labels, 0, False)
+        if not ok2:
+            return
+        c = cands[labels.index(chosen_lbl)]
+        if c.title:
+            self.ed_title.setText(c.title)
+        if c.author:
+            self.ed_author.setText(c.author)
+        if c.publisher:
+            self.ed_publisher.setText(c.publisher)
+        if c.language:
+            self.ed_language.setText(c.language)
+        if c.tags:
+            self.ed_tags.setText(", ".join(c.tags[:6]))
+        if c.description:
+            self.ed_desc.setPlainText(c.description)
+        if c.cover_url:
+            try:
+                raw = download_image_bytes(c.cover_url)
+                if raw:
+                    saved = save_cover_image(raw, self.book["file_path"])
+                    if saved:
+                        self.new_cover_path = saved
+                        self._refresh_cover_preview()
+            except Exception:
+                pass
+        QMessageBox.information(self, "Metadatos aplicados", f"Ficha actualizada desde {c.source}. Pulsa 'Guardar cambios' para confirmar.")
 
     def _run_convert(self) -> None:
         cal_path = self.settings.get("calibre_convert_path", "")

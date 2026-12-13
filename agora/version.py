@@ -7,8 +7,9 @@ APP_NAME = "Ágora de Letras Ultimate"
 APP_SHORT_NAME = "Ágora de Letras"
 APP_SUBTITLE = "Biblioteca Universal · Libros, Cómics y Documentos"
 APP_AUTHOR = "Design by Plodi"
-APP_VERSION = "1.0.1"
-APP_ID = "Plodi.AgoraDeLetras.Ultimate.1"
+APP_VERSION = "2.0.0"
+APP_ID = "Plodi.AgoraDeLetras.Ultimate.2"
+GITHUB_REPO = "laretrocueva/Agora-de-letras-ultimate"
 
 if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
     PROJECT_ROOT = Path(sys._MEIPASS)

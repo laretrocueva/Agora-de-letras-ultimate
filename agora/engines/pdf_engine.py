@@ -6,7 +6,7 @@ from io import BytesIO
 from pathlib import Path
 
 import pymupdf as fitz  # PyMuPDF
-from PIL import Image, ImageEnhance, ImageFilter, ImageOps
+from PIL import Image, ImageChops, ImageEnhance, ImageFilter, ImageOps
 
 from .base import BaseEngine, ChapterInfo, MetadataResult, SearchHit
 
@@ -19,20 +19,36 @@ def apply_image_filters(
     gamma: float = 1.0,
     sharpen: bool = False,
     invert: bool = False,
+    auto_crop: bool = False,
 ) -> bytes:
-    """Apply optional visual enhancements (brightness, contrast, gamma, sharpen, invert)."""
+    """Apply optional visual enhancements (auto-crop white margins, brightness, contrast, gamma, sharpen, invert)."""
     needs_fx = (
         abs(brightness - 1.0) > 0.02
         or abs(contrast - 1.0) > 0.02
         or abs(gamma - 1.0) > 0.02
         or sharpen
         or invert
+        or auto_crop
     )
     if not needs_fx:
         return raw_bytes
 
     with Image.open(BytesIO(raw_bytes)) as img:
         img = img.convert("RGB")
+        if auto_crop:
+            bg = Image.new("RGB", img.size, img.getpixel((2, 2)) if img.width > 4 and img.height > 4 else (255, 255, 255))
+            diff = ImageChops.difference(img, bg).convert("L")
+            # Ignore faint scanner noise (< 18)
+            diff = diff.point(lambda x: 255 if x > 18 else 0)
+            bbox = diff.getbbox()
+            if bbox:
+                pad = 12
+                x0 = max(0, bbox[0] - pad)
+                y0 = max(0, bbox[1] - pad)
+                x1 = min(img.width, bbox[2] + pad)
+                y1 = min(img.height, bbox[3] + pad)
+                if (x1 - x0) > img.width * 0.25 and (y1 - y0) > img.height * 0.25:
+                    img = img.crop((x0, y0, x1, y1))
         if invert:
             img = ImageOps.invert(img)
         if abs(brightness - 1.0) > 0.02:
@@ -114,6 +130,7 @@ class PdfEngine(BaseEngine):
         gamma: float = 1.0,
         sharpen: bool = False,
         invert: bool = False,
+        auto_crop: bool = False,
     ) -> bytes:
         if self._doc is None or page_index < 0 or page_index >= len(self._doc):
             return b""
@@ -129,6 +146,7 @@ class PdfEngine(BaseEngine):
             gamma=gamma,
             sharpen=sharpen,
             invert=invert,
+            auto_crop=auto_crop,
         )
 
     def render_cover_bytes(self) -> bytes:

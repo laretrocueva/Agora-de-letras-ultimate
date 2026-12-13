@@ -223,12 +223,78 @@ def run_all_tests() -> None:
             assert "Gran frase" in md_notes.read_text(encoding="utf-8")
             print("[OK] Android v3 JSON backup sync & Markdown notes export verified")
 
-            # Test Qt6 GUI instantiation (MainWindow + Multi-Tab Reader + Split View + Dialogs)
+            # v2.0 Core Verification: FTS5 Global Search, Wi-Fi/OPDS, Ambient WAV, Spoiler-Free AI, PNG Cards
+            from agora.core.ai_studio import (
+                generate_hasta_aqui_summary,
+                generate_podcast_script,
+                generate_xray_characters,
+            )
+            from agora.core.audio_ambient import ensure_ambient_wav
+            from agora.core.card_generator import generate_quote_card_png, generate_wrapped_card_png
+            from agora.core.fts_search import index_library_fts
+            from agora.core.wifi_opds_server import AgoraWifiOpdsServer, generate_qr_png_bytes
+
+            fts_res = index_library_fts(db)
+            assert fts_res["indexed"] >= 6, f"Expected FTS indexed docs, got {fts_res}"
+            fts_hits = db.search_global_fts("oro antiguo")
+            assert len(fts_hits) >= 1 and "Ágora" in fts_hits[0]["title"]
+            print(f"[OK] Global FTS5 indexed {fts_res['indexed']} docs & matched '{fts_hits[0]['title']}'")
+
+            # Wi-Fi + OPDS 1.2 + QR code verification
+            qr_bytes = generate_qr_png_bytes("http://127.0.0.1:18085")
+            assert len(qr_bytes) > 200
+            srv = AgoraWifiOpdsServer(db, port=18085)
+            ok_srv, srv_url = srv.start()
+            assert ok_srv, f"Wi-Fi server failed: {srv_url}"
+            try:
+                import urllib.request
+                opds_xml = urllib.request.urlopen("http://127.0.0.1:18085/opds", timeout=5).read().decode("utf-8")
+                assert "opds-catalog" in opds_xml and "El Jardín del Ágora" in opds_xml
+                web_html = urllib.request.urlopen("http://127.0.0.1:18085/", timeout=5).read().decode("utf-8")
+                assert "ÁGORA DE LETRAS ULTIMATE" in web_html
+            finally:
+                srv.stop()
+            print("[OK] Wi-Fi Web Companion, OPDS 1.2 Atom XML & QR generator verified")
+
+            # Offline procedural ambient audio synthesis
+            rain_wav = ensure_ambient_wav("rain")
+            fire_wav = ensure_ambient_wav("fireplace")
+            assert rain_wav.is_file() and rain_wav.stat().st_size > 100_000
+            assert fire_wav.is_file() and fire_wav.stat().st_size > 100_000
+            print("[OK] 100% offline procedural ambient WAV synthesis verified")
+
+            # Spoiler-Free AI Studio (offline mode) — verify chapter 1 does NOT leak chapter 2 text!
+            ep_ai = create_engine(files["epub"])
+            sum_txt = generate_hasta_aqui_summary(ep_ai, 1)
+            assert "Segundo capítulo" not in sum_txt and len(sum_txt) > 50
+            xray_txt = generate_xray_characters(ep_ai, 1)
+            assert len(xray_txt) > 20
+            pod_txt = generate_podcast_script(ep_ai, 1)
+            assert "SOFÍA:" in pod_txt and "MATEO:" in pod_txt
+            ep_ai.close()
+            print("[OK] Spoiler-free AI («Hasta aquí», «X-Ray», Podcast Sofía & Mateo) verified")
+
+            # HD Quote Card & Ágora Wrapped PNG generation (1080x1350)
+            q_png = generate_quote_card_png("Brillaba el oro antiguo sobre el azul marino.", "El Jardín del Ágora", "Plodi", tmp / "quote.png")
+            w_png = generate_wrapped_card_png(counts, books[:5], tmp / "wrapped.png")
+            with Image.open(q_png) as imq:
+                assert imq.size == (1080, 1350)
+            with Image.open(w_png) as imw:
+                assert imw.size == (1080, 1350)
+            print("[OK] HD Quote Card PNG & Ágora Wrapped PNG (1080x1350) verified")
+
+            # Test Qt6 GUI instantiation (MainWindow + Multi-Tab v2 Reader + All v2 Dialogs)
             from PySide6.QtWidgets import QApplication
             from agora.ui.main_window import MainWindow
             from agora.ui.metadata_dialog import MetadataDialog
             from agora.ui.settings_dialog import SettingsDialog
             from agora.ui.stats_dialog import StatsDialog
+            from agora.ui.v2_dialogs import (
+                BatchToolsDialog,
+                BridgeDialog,
+                CommandPaletteDialog,
+                GlobalSearchDialog,
+            )
 
             app = QApplication.instance() or QApplication(sys.argv)
             win = MainWindow(db, settings)
@@ -237,34 +303,42 @@ def run_all_tests() -> None:
             win.open_book_in_tab(int(epub_book["id"]), open_split_notes=True)
             assert len(win._open_tabs) == 1
             tab = win._open_tabs[int(epub_book["id"])]
-            # Verify TOC jump, chapter boundary NEXT/PREV, and paginated <-> scroll toggle
+            # Verify TOC jump, chapter boundary NEXT/PREV, 2-Page Open Book, AI & Audio tabs
             tab.primary_pane.jump_to(2, 0)
             assert tab.primary_pane.current_chapter == 2
             tab.primary_pane._on_web_title_changed("AGORA_PREV:123")
             assert tab.primary_pane.current_chapter == 1
             tab.primary_pane._on_web_title_changed("AGORA_NEXT:124")
             assert tab.primary_pane.current_chapter == 2
-            tab.primary_pane._toggle_paginated(False)
-            assert tab.primary_pane.paginated_mode is False
-            tab.primary_pane._toggle_paginated(True)
-            assert tab.primary_pane.paginated_mode is True
+            tab.primary_pane.layout_mode = "two_page"
+            tab.primary_pane._render_reflowable()
+            tab.set_split_mode("ai")
+            tab.set_split_mode("audio")
             tab.set_split_mode("dual_doc")
             tab.open_secondary_document(files["cbz"])
             assert tab._secondary_pane is not None
 
-            # Open a second tab (PDF) simultaneously
-            pdf_book = db.get_book_by_path(str(files["pdf"]))
-            assert pdf_book is not None
-            win.open_book_in_tab(int(pdf_book["id"]))
-            assert len(win._open_tabs) == 2
+            # Open Comic tab & verify Loupe + Auto-Crop + Thumbnails
+            cbz_book = db.get_book_by_path(str(files["cbz"]))
+            assert cbz_book is not None
+            win.open_book_in_tab(int(cbz_book["id"]))
+            cbz_tab = win._open_tabs[int(cbz_book["id"])]
+            cbz_tab.primary_pane._toggle_loupe(True)
+            cbz_tab.primary_pane._toggle_auto_crop(True)
+            cbz_tab.primary_pane._toggle_thumbs(True)
+            assert cbz_tab.primary_pane.thumb_strip.count() == 3
 
-            # Instantiate dialogs
+            # Instantiate all v1 + v2 dialogs
             SettingsDialog(db, settings, win)
             MetadataDialog(db, settings, books[0], win)
             StatsDialog(db, win)
+            BridgeDialog(db, settings, win.wifi_server, win)
+            GlobalSearchDialog(db, settings, win)
+            BatchToolsDialog(db, settings, win)
+            CommandPaletteDialog([("📖", "Test", lambda: None)], win)
 
             win.close()
-            print("[OK] Qt6 MainWindow, Multi-Tab Split Reader (Notes + Dual Doc), and all Dialogs verified!")
+            print("[OK] Qt6 v2.0 MainWindow, Open Book 2-Page, Loupe/Thumbs, AI/Audio Studio & ALL Dialogs verified!")
         finally:
             try:
                 db.close()

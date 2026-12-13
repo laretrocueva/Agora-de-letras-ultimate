@@ -114,6 +114,13 @@ CREATE INDEX IF NOT EXISTS idx_books_title ON books(title);
 CREATE INDEX IF NOT EXISTS idx_books_author ON books(author);
 CREATE INDEX IF NOT EXISTS idx_books_category ON books(category);
 CREATE INDEX IF NOT EXISTS idx_books_last_opened ON books(last_opened_at DESC);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS book_text_fts USING fts5(
+    book_id UNINDEXED,
+    chapter_index UNINDEXED,
+    chapter_title,
+    content
+);
 """
 
 
@@ -611,3 +618,59 @@ class LibraryDatabase:
             key = f"{d['title'].strip().lower()}::{d['author'].strip().lower()}"
             groups.setdefault(key, []).append(d)
         return [g for g in groups.values() if len(g) > 1]
+
+    # ------------------------------------------------------------------
+    # Global Full-Text Search (SQLite FTS5)
+    # ------------------------------------------------------------------
+    def clear_book_fts(self, book_id: int) -> None:
+        self._conn.execute("DELETE FROM book_text_fts WHERE book_id = ?", (book_id,))
+        self._conn.commit()
+
+    def index_book_fts_chunks(self, book_id: int, chunks: list[tuple[int, str, str]]) -> None:
+        """Replace FTS5 entries for a book: list of (chapter_or_page_idx, label, plain_text)."""
+        self._conn.execute("DELETE FROM book_text_fts WHERE book_id = ?", (book_id,))
+        self._conn.executemany(
+            "INSERT INTO book_text_fts(book_id, chapter_index, chapter_title, content) VALUES (?, ?, ?, ?)",
+            [(book_id, idx, lbl, txt) for idx, lbl, txt in chunks if txt.strip()],
+        )
+        self._conn.commit()
+
+    def get_fts_indexed_book_ids(self) -> set[int]:
+        rows = self._conn.execute("SELECT DISTINCT book_id FROM book_text_fts").fetchall()
+        return {int(r["book_id"]) for r in rows}
+
+    def search_global_fts(self, query: str, limit: int = 80) -> list[dict[str, Any]]:
+        """Full-text search across every indexed book in the library."""
+        q = query.strip()
+        if not q:
+            return []
+        # Escape FTS5 special characters safely using phrase quoting
+        safe_q = '"' + q.replace('"', '""') + '"'
+        try:
+            rows = self._conn.execute(
+                """
+                SELECT
+                    f.book_id,
+                    f.chapter_index,
+                    f.chapter_title,
+                    snippet(book_text_fts, 3, '【', '】', '…', 20) AS snippet,
+                    b.title,
+                    b.author,
+                    b.format
+                FROM book_text_fts f
+                JOIN books b ON b.id = f.book_id
+                WHERE book_text_fts MATCH ?
+                LIMIT ?
+                """,
+                (safe_q, limit),
+            ).fetchall()
+            return [dict(r) for r in rows]
+        except Exception:
+            return []
+
+    def list_highlights_for_chapter(self, book_id: int, chapter_index: int) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM highlights WHERE book_id = ? AND chapter_index = ? ORDER BY created_at ASC",
+            (book_id, chapter_index),
+        ).fetchall()
+        return [dict(r) for r in rows]

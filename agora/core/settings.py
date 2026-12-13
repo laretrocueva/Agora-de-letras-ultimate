@@ -88,6 +88,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "reader_first_line_indent": False,
     "reader_bionic_mode": False,
     "reader_paginated": True,             # True = page-by-page columns, False = continuous scroll
+    "reader_layout_mode": "paginated",    # paginated | two_page | scroll
     "reader_warm_filter": 0,              # 0..40 warm amber tint intensity
     "reader_smooth_scroll": True,
     "reader_show_status_bar": True,
@@ -101,15 +102,32 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "comic_gamma": 1.0,                   # 0.6..1.8
     "comic_sharpen": False,
     "comic_invert_colors": False,
-    "comic_show_thumbnails": True,
+    "comic_auto_crop": False,             # Auto-trim white margins on scanned PDFs/comics
+    "comic_show_thumbnails": False,
     "comic_preload_pages": 2,
     "pdf_render_dpi": 160,                # 110..300 DPI
 
-    # --- Split View & Study Studio ---
-    "default_split_mode": "none",         # none | notes | dual_doc
+    # --- Split View, Audio TTS, Ambient & AI Studio (v2.0) ---
+    "default_split_mode": "none",         # none | notes | dual_doc | ai | audio
     "default_highlight_color": "#D4AF37", # Gold, Emerald, Sky, Rose
     "track_reading_time": True,
     "pomodoro_minutes": 25,
+    "tts_engine": "auto",                 # auto | edge | sapi
+    "tts_voice": "es-ES-AlvaroNeural",
+    "tts_rate": 1.0,
+    "gemini_api_key": "",
+    "translate_target_lang": "es",
+
+    # --- Ecosystem: Wi-Fi / OPDS, WebDAV / KOReader Sync, Privacy & Updates (v2.0) ---
+    "wifi_server_port": 8085,
+    "webdav_url": "",
+    "webdav_user": "",
+    "webdav_password": "",
+    "koreader_sync_url": "https://sync.koreader.rocks",
+    "koreader_sync_user": "",
+    "koreader_sync_pass": "",
+    "private_shelf_pin_hash": "",
+    "check_updates_on_startup": True,
 
     # --- Hybrid Library & External Integrations ---
     "hybrid_no_duplicate": True,          # Link folders in place without copying files

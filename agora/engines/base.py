@@ -84,6 +84,7 @@ class BaseEngine:
         gamma: float = 1.0,
         sharpen: bool = False,
         invert: bool = False,
+        auto_crop: bool = False,
     ) -> bytes:
         """Return PNG/JPEG bytes for the requested page."""
         return b""

@@ -2,19 +2,24 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QDialog,
+    QFileDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
     QListWidget,
+    QMessageBox,
     QPushButton,
     QVBoxLayout,
     QWidget,
 )
 
+from ..core.card_generator import generate_wrapped_card_png
 from ..core.database import LibraryDatabase
 from .library_widget import make_circular_logo
 
@@ -103,7 +108,22 @@ class StatsDialog(QDialog):
             lst.addItem("Empieza a leer un libro o cómic para ver tu registro diario aquí.")
         root.addWidget(lst, 1)
 
+        btn_row = QHBoxLayout()
+        btn_png = QPushButton("🖼️ Exportar Tarjeta Ágora Wrapped HD (.png)")
+        btn_png.clicked.connect(self._export_wrapped_png)
         btn_close = QPushButton("Cerrar")
         btn_close.setObjectName("PrimaryButton")
         btn_close.clicked.connect(self.accept)
-        root.addWidget(btn_close, alignment=Qt.AlignmentFlag.AlignRight)
+        btn_row.addWidget(btn_png)
+        btn_row.addStretch()
+        btn_row.addWidget(btn_close)
+        root.addLayout(btn_row)
+
+    def _export_wrapped_png(self) -> None:
+        default = str(Path.home() / "Pictures" / "Agora_Wrapped_HD.png")
+        target, _ = QFileDialog.getSaveFileName(self, "Guardar Tarjeta Ágora Wrapped HD", default, "Imagen PNG (*.png)")
+        if target:
+            counts = self.db.get_counts()
+            top = self.db.list_books(sort_by="rating")[:5]
+            generate_wrapped_card_png(counts, top, Path(target))
+            QMessageBox.information(self, "Tarjeta creada", f"Ágora Wrapped guardado en:\n{target}")

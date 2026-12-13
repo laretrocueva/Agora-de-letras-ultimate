@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
+import webbrowser
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QAction, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -34,6 +36,8 @@ from PySide6.QtWidgets import (
 from ..core.database import LibraryDatabase
 from ..core.scanner import import_calibre_library, import_single_file, scan_folder_hybrid
 from ..core.settings import SettingsManager
+from ..core.updater import UpdateInfo, check_github_updates
+from ..core.wifi_opds_server import AgoraWifiOpdsServer
 from ..version import ALL_SUPPORTED_FORMATS, APP_AUTHOR, APP_NAME, APP_VERSION, FORMAT_LABELS
 from .library_widget import LibraryWidget, make_book_cover_pixmap, make_circular_logo
 from .metadata_dialog import MetadataDialog
@@ -41,6 +45,7 @@ from .reader_tab import ReaderTab
 from .settings_dialog import SettingsDialog
 from .stats_dialog import StatsDialog
 from .themes import THEMES, build_app_qss, get_theme
+from .v2_dialogs import BatchToolsDialog, BridgeDialog, CommandPaletteDialog, GlobalSearchDialog
 
 
 # ----------------------------------------------------------------------
@@ -101,6 +106,13 @@ class ScanWorker(QThread):
             self.failed.emit(str(exc))
 
 
+class _UpdateCheckWorker(QThread):
+    result = Signal(object)
+
+    def run(self) -> None:
+        self.result.emit(check_github_updates())
+
+
 # ----------------------------------------------------------------------
 # Main Window
 # ----------------------------------------------------------------------
@@ -110,8 +122,11 @@ class MainWindow(QMainWindow):
         self.db = db
         self.settings = settings
         self._scan_worker: ScanWorker | None = None
+        self._upd_worker: _UpdateCheckWorker | None = None
         self._open_tabs: dict[int, ReaderTab] = {}  # book_id -> ReaderTab
         self._selected_book_id: int | None = None
+        self._unlocked_private_shelves: set[int] = set()
+        self.wifi_server = AgoraWifiOpdsServer(self.db, port=int(self.settings.get("wifi_server_port", 8085)))
 
         # Active library filter state
         self._filter_state: dict[str, Any] = {
@@ -133,6 +148,8 @@ class MainWindow(QMainWindow):
         self.apply_theme()
         self.refresh_all()
         self._restore_saved_tabs()
+        if self.settings.get("check_updates_on_startup", True):
+            QTimer.singleShot(3500, lambda: self._check_updates(silent=True))
 
     # ------------------------------------------------------------------
     # Menu Bar
@@ -183,6 +200,25 @@ class MainWindow(QMainWindow):
         m_view.addAction(act_zen)
 
         m_tools = mb.addMenu("Herramientas")
+        act_fts = QAction("🔍 Búsqueda global en TODOS los libros (FTS5)…", self)
+        act_fts.setShortcut("Ctrl+Shift+F")
+        act_fts.triggered.connect(self._open_global_search)
+        m_tools.addAction(act_fts)
+
+        act_bridge = QAction("📡 Puente Wi-Fi / OPDS + USB Kindle/Kobo + WebDAV…", self)
+        act_bridge.triggered.connect(self._open_bridge_dialog)
+        m_tools.addAction(act_bridge)
+
+        act_batch = QAction("⚡ Herramientas por Lotes (Metadatos HD y Conversión)…", self)
+        act_batch.triggered.connect(self._open_batch_dialog)
+        m_tools.addAction(act_batch)
+
+        act_pal = QAction("⌘ Paleta de Comandos rápida…", self)
+        act_pal.setShortcut("Ctrl+P")
+        act_pal.triggered.connect(self._open_command_palette)
+        m_tools.addAction(act_pal)
+
+        m_tools.addSeparator()
         act_stats = QAction("📊 Ágora Wrapped y Estadísticas…", self)
         act_stats.triggered.connect(self._open_stats_dialog)
         m_tools.addAction(act_stats)
@@ -193,6 +229,10 @@ class MainWindow(QMainWindow):
         m_tools.addAction(act_settings)
 
         m_help = mb.addMenu("Ayuda")
+        act_upd = QAction("🔄 Comprobar actualizaciones en GitHub…", self)
+        act_upd.triggered.connect(lambda: self._check_updates(silent=False))
+        m_help.addAction(act_upd)
+
         act_about = QAction("Acerca de Ágora de Letras Ultimate", self)
         act_about.triggered.connect(self._show_about)
         m_help.addAction(act_about)
@@ -302,6 +342,30 @@ class MainWindow(QMainWindow):
         btn_stats.setToolTip("Ágora Wrapped y Estadísticas")
         btn_stats.clicked.connect(self._open_stats_dialog)
         tlay.addWidget(btn_stats)
+
+        btn_fts = QPushButton("🔎")
+        btn_fts.setObjectName("GhostButton")
+        btn_fts.setToolTip("Búsqueda Global dentro de TODOS tus libros (Ctrl+Shift+F)")
+        btn_fts.clicked.connect(self._open_global_search)
+        tlay.addWidget(btn_fts)
+
+        btn_bridge = QPushButton("📡")
+        btn_bridge.setObjectName("GhostButton")
+        btn_bridge.setToolTip("Puente Wi-Fi/OPDS (QR Android), USB Kindle/Kobo y WebDAV")
+        btn_bridge.clicked.connect(self._open_bridge_dialog)
+        tlay.addWidget(btn_bridge)
+
+        btn_batch = QPushButton("⚡")
+        btn_batch.setObjectName("GhostButton")
+        btn_batch.setToolTip("Herramientas por lotes: Portadas HD, etiquetas y conversión")
+        btn_batch.clicked.connect(self._open_batch_dialog)
+        tlay.addWidget(btn_batch)
+
+        btn_pal = QPushButton("⌘")
+        btn_pal.setObjectName("GhostButton")
+        btn_pal.setToolTip("Paleta de Comandos rápida (Ctrl+P)")
+        btn_pal.clicked.connect(self._open_command_palette)
+        tlay.addWidget(btn_pal)
 
         btn_cfg = QPushButton("⚙ Ajustes")
         btn_cfg.clicked.connect(self._open_settings_dialog)
@@ -528,7 +592,12 @@ class MainWindow(QMainWindow):
         cols = self.db.list_collections()
         g_col = add_group("ESTANTERÍAS")
         for c in cols:
-            add_leaf(g_col, f"{c['icon']}  {c['name']} ({c['book_count']})", {"collection_id": int(c["id"])})
+            lock = "🔒 " if c.get("is_private") else ""
+            add_leaf(
+                g_col,
+                f"{lock}{c['icon']}  {c['name']} ({c['book_count']})",
+                {"collection_id": int(c["id"]), "is_private": bool(c.get("is_private"))},
+            )
         if not cols:
             empty = QTreeWidgetItem(["(Crea una con + Estantería)"])
             empty.setFlags(Qt.ItemFlag.NoItemFlags)
@@ -557,6 +626,19 @@ class MainWindow(QMainWindow):
         payload = item.data(0, Qt.ItemDataRole.UserRole)
         if not payload:
             return
+        if payload.get("is_private") and payload.get("collection_id") is not None:
+            cid = int(payload["collection_id"])
+            pin_hash = self.settings.get("private_shelf_pin_hash", "")
+            if pin_hash and cid not in self._unlocked_private_shelves:
+                entered, ok = QInputDialog.getText(
+                    self, "🔒 Estantería privada", "Introduce tu PIN para abrir esta estantería:", QLineEdit.EchoMode.Password
+                )
+                if not ok:
+                    return
+                if hashlib.sha256(entered.strip().encode("utf-8")).hexdigest() != pin_hash:
+                    QMessageBox.warning(self, "PIN incorrecto", "El PIN introducido no coincide.")
+                    return
+                self._unlocked_private_shelves.add(cid)
         self._filter_state = {
             "category": "all",
             "filter_mode": "all",
@@ -566,7 +648,7 @@ class MainWindow(QMainWindow):
             "folder_path": "",
         }
         if not payload.get("reset"):
-            self._filter_state.update(payload)
+            self._filter_state.update({k: v for k, v in payload.items() if k in self._filter_state})
         self.tabs.setCurrentIndex(0)
         self.refresh_library()
 
@@ -826,7 +908,22 @@ class MainWindow(QMainWindow):
     def _create_shelf_dialog(self) -> None:
         name, ok = QInputDialog.getText(self, "Nueva estantería", "Nombre de la estantería:")
         if ok and name.strip():
-            self.db.create_collection(name.strip())
+            is_priv = (
+                QMessageBox.question(
+                    self,
+                    "¿Estantería privada?",
+                    f"¿Quieres proteger '{name.strip()}' como estantería privada 🔒 (con PIN)?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                )
+                == QMessageBox.StandardButton.Yes
+            )
+            if is_priv and not self.settings.get("private_shelf_pin_hash", ""):
+                pin, ok2 = QInputDialog.getText(
+                    self, "Configurar PIN", "Crea un PIN para tus estanterías privadas:", QLineEdit.EchoMode.Password
+                )
+                if ok2 and pin.strip():
+                    self.settings.set("private_shelf_pin_hash", hashlib.sha256(pin.strip().encode("utf-8")).hexdigest())
+            self.db.create_collection(name.strip(), is_private=is_priv)
             self._rebuild_sidebar()
 
     def _open_selected_book(self) -> None:
@@ -932,6 +1029,72 @@ class MainWindow(QMainWindow):
     def _open_stats_dialog(self) -> None:
         StatsDialog(self.db, self).exec()
 
+    def _open_bridge_dialog(self) -> None:
+        dlg = BridgeDialog(self.db, self.settings, self.wifi_server, self)
+        dlg.library_changed.connect(self.refresh_all)
+        dlg.exec()
+
+    def _open_global_search(self) -> None:
+        dlg = GlobalSearchDialog(self.db, self.settings, self)
+        dlg.open_match.connect(self._open_book_at_location)
+        dlg.exec()
+
+    def _open_book_at_location(self, book_id: int, loc_idx: int) -> None:
+        self.open_book_in_tab(book_id)
+        if book_id in self._open_tabs:
+            self._open_tabs[book_id].primary_pane.jump_to(loc_idx, loc_idx)
+
+    def _open_batch_dialog(self) -> None:
+        dlg = BatchToolsDialog(self.db, self.settings, self)
+        dlg.library_changed.connect(self.refresh_all)
+        dlg.exec()
+
+    def _open_command_palette(self) -> None:
+        entries = [
+            ("⚡ Acción", "Abrir libro, cómic o documento…", self._open_files_dialog),
+            ("⚡ Acción", "Vincular carpeta (sin duplicar)…", self._link_folder_dialog),
+            ("⚡ Acción", "Importar biblioteca de Calibre…", self._import_calibre_dialog),
+            ("🔍 Buscar", "Búsqueda global en TODOS los libros (FTS5)…", self._open_global_search),
+            ("📡 Puente", "Servidor Wi-Fi / OPDS (QR Android) y USB Kindle/Kobo…", self._open_bridge_dialog),
+            ("⚡ Lotes", "Descargar portadas HD y herramientas por lotes…", self._open_batch_dialog),
+            ("📊 Stats", "Ágora Wrapped y Estadísticas HD…", self._open_stats_dialog),
+            ("⚙ Ajustes", "Configuración completa…", self._open_settings_dialog),
+            ("⛶ Vista", "Alternar Pantalla Completa / Modo Zen (F11)", self._toggle_fullscreen),
+            ("🔄 App", "Comprobar actualizaciones en GitHub…", lambda: self._check_updates(silent=False)),
+        ]
+        for key, pal in THEMES.items():
+            entries.append(("🎨 Tema", f"Cambiar tema a {pal.label}", lambda k=key: (self.settings.set("ui_theme", k), self.apply_theme())))
+        for b in self.db.list_books(sort_by="recent")[:120]:
+            bid = int(b["id"])
+            entries.append((f"📖 {b['format'].upper()}", f"{b['title']} — {b['author']}", lambda i=bid: self.open_book_in_tab(i)))
+        CommandPaletteDialog(entries, self).exec()
+
+    def _check_updates(self, *, silent: bool = False) -> None:
+        self._upd_worker = _UpdateCheckWorker()
+        self._upd_worker.result.connect(lambda info: self._on_update_result(info, silent=silent))
+        self._upd_worker.start()
+
+    def _on_update_result(self, info: UpdateInfo | None, *, silent: bool) -> None:
+        if info is None:
+            if not silent:
+                QMessageBox.information(self, "Actualizaciones", "No se pudo conectar con GitHub Releases en este momento.")
+            return
+        if info.has_update:
+            ans = QMessageBox.question(
+                self,
+                "Nueva versión disponible",
+                f"Hay una nueva versión de {APP_NAME}: v{info.latest_version} (actual: v{info.current_version}).\n\n"
+                "¿Quieres abrir la página de descarga en GitHub Releases?",
+            )
+            if ans == QMessageBox.StandardButton.Yes:
+                webbrowser.open(info.download_url or info.release_url)
+        elif not silent:
+            QMessageBox.information(
+                self,
+                "Aplicación actualizada",
+                f"Ya tienes la última versión de {APP_NAME} (v{info.current_version}).",
+            )
+
     def _toggle_fullscreen(self) -> None:
         if self.isFullScreen():
             self.showNormal()
@@ -952,9 +1115,12 @@ class MainWindow(QMainWindow):
 
     def _setup_shortcuts(self) -> None:
         QShortcut(QKeySequence("Ctrl+K"), self, lambda: self.ed_search.setFocus())
+        QShortcut(QKeySequence("Ctrl+P"), self, self._open_command_palette)
+        QShortcut(QKeySequence("Ctrl+Shift+F"), self, self._open_global_search)
         QShortcut(QKeySequence("Ctrl+W"), self, lambda: self._close_reader_tab(self.tabs.currentIndex()))
 
     def closeEvent(self, event) -> None:
+        self.wifi_server.stop()
         # Save open tab book IDs for session restore
         self.settings.set("last_open_book_ids", list(self._open_tabs.keys()))
         for tab in list(self._open_tabs.values()):

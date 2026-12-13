@@ -115,6 +115,7 @@ class ComicEngine(BaseEngine):
         gamma: float = 1.0,
         sharpen: bool = False,
         invert: bool = False,
+        auto_crop: bool = False,
     ) -> bytes:
         raw = self._read_raw(page_index)
         if not raw:
@@ -126,6 +127,7 @@ class ComicEngine(BaseEngine):
             gamma=gamma,
             sharpen=sharpen,
             invert=invert,
+            auto_crop=auto_crop,
         )
 
     def render_cover_bytes(self) -> bytes:

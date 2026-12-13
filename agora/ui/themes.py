@@ -520,8 +520,12 @@ def build_reader_html_document(
     settings: dict[str, Any],
     *,
     paginated: bool | None = None,
+    layout_mode: str | None = None,
+    highlights: list[dict[str, Any]] | None = None,
 ) -> str:
-    """Wrap reflowable chapter HTML in a luxurious editorial page with true pagination or scroll."""
+    """Wrap reflowable chapter HTML with 1-page, 2-page Open Book, or Scroll + visual highlights & selection toolbar."""
+    import json as _json
+
     font_family = settings.get("reader_font_family", "Georgia")
     font_size = int(settings.get("reader_font_size", 18))
     line_height = float(settings.get("reader_line_height", 1.65))
@@ -531,11 +535,44 @@ def build_reader_html_document(
     p_spacing = int(settings.get("reader_paragraph_spacing", 12))
     indent = "1.6em" if settings.get("reader_first_line_indent", False) else "0"
     warm = int(settings.get("reader_warm_filter", 0))
-    use_paginated = bool(settings.get("reader_paginated", True)) if paginated is None else bool(paginated)
+
+    if layout_mode is None:
+        if paginated is False:
+            mode = "scroll"
+        else:
+            mode = str(settings.get("reader_layout_mode", "paginated"))
+    else:
+        mode = layout_mode
+
+    use_paginated = mode in ("paginated", "two_page")
+    cols_per_spread = 2 if mode == "two_page" else 1
+    frame_max_w = (max_width * 2 + 80) if mode == "two_page" else (max_width + margin_h * 2)
+    pad_h = min(margin_h, 48) if mode == "two_page" else margin_h
+    gap_px = 56 if mode == "two_page" else max(48, margin_h * 2)
+
     warm_overlay = (
         f"body::after {{ content: ''; position: fixed; inset: 0; pointer-events: none; "
         f"background: rgba(255, 168, 60, {warm / 180.0:.3f}); z-index: 9999; }}"
         if warm > 0
+        else ""
+    )
+
+    spine_css = (
+        """
+        #agora-frame::before {
+          content: '';
+          position: absolute;
+          top: 16px;
+          bottom: 16px;
+          left: 50%;
+          width: 34px;
+          transform: translateX(-50%);
+          pointer-events: none;
+          z-index: 20;
+          background: linear-gradient(90deg, rgba(0,0,0,0) 0%, rgba(0,0,0,0.16) 50%, rgba(0,0,0,0) 100%);
+        }
+        """
+        if mode == "two_page"
         else ""
     )
 
@@ -556,21 +593,22 @@ def build_reader_html_document(
           align-items: stretch;
         }}
         #agora-frame {{
-          width: min(100vw, {max_width + margin_h * 2}px);
+          position: relative;
+          width: min(100vw, {frame_max_w}px);
           height: 100vh;
           overflow: hidden;
           box-sizing: border-box;
-          padding: 28px {margin_h}px 32px {margin_h}px;
+          padding: 28px {pad_h}px 32px {pad_h}px;
         }}
+        {spine_css}
         .agora-page {{
           height: calc(100vh - 60px);
           column-fill: auto;
-          column-gap: {max(48, margin_h * 2)}px;
-          column-width: calc(min(100vw, {max_width + margin_h * 2}px) - {margin_h * 2}px);
+          column-gap: {gap_px}px;
           text-align: {align};
           word-wrap: break-word;
           overflow-wrap: break-word;
-          transition: transform 140ms ease-out;
+          transition: transform 150ms ease-out;
           will-change: transform;
         }}
         img {{
@@ -609,7 +647,10 @@ def build_reader_html_document(
     )
 
     mode_flag = "true" if use_paginated else "false"
-    gap_px = max(48, margin_h * 2)
+    hl_json = _json.dumps(
+        [{"text": h.get("selected_text", ""), "color": h.get("color_hex", "#D4AF37")} for h in (highlights or [])],
+        ensure_ascii=False,
+    )
 
     return f"""<!DOCTYPE html>
 <html lang="es">
@@ -665,20 +706,9 @@ def build_reader_html_document(
     border: 1px solid {palette.border};
     border-radius: 6px;
   }}
-  code {{
-    padding: 1px 5px;
-    font-size: 0.88em;
-  }}
-  pre {{
-    padding: 14px;
-    overflow-x: auto;
-    text-align: left;
-    line-height: 1.45;
-  }}
-  .table-wrap {{
-    overflow-x: auto;
-    margin: 14px 0;
-  }}
+  code {{ padding: 1px 5px; font-size: 0.88em; }}
+  pre {{ padding: 14px; overflow-x: auto; text-align: left; line-height: 1.45; }}
+  .table-wrap {{ overflow-x: auto; margin: 14px 0; }}
   table.agora-table, table {{
     border-collapse: collapse;
     width: 100%;
@@ -686,15 +716,8 @@ def build_reader_html_document(
     font-size: 0.9em;
     text-align: left;
   }}
-  th, td {{
-    border: 1px solid {palette.border};
-    padding: 7px 10px;
-  }}
-  th {{
-    background-color: {palette.surface_alt};
-    color: {palette.accent};
-    font-weight: 700;
-  }}
+  th, td {{ border: 1px solid {palette.border}; padding: 7px 10px; }}
+  th {{ background-color: {palette.surface_alt}; color: {palette.accent}; font-weight: 700; }}
   .slide-card {{
     background-color: {palette.surface};
     border: 1px solid {palette.border};
@@ -704,12 +727,53 @@ def build_reader_html_document(
     margin: 16px 0;
     box-shadow: 0 6px 20px rgba(0, 0, 0, 0.16);
   }}
-  b.bionic {{
-    font-weight: 700;
+  b.bionic {{ font-weight: 700; }}
+  mark.agora-hl {{
+    color: inherit;
+    padding: 1px 2px;
+    border-radius: 3px;
   }}
   ::selection {{
     background-color: {palette.accent};
     color: {palette.accent_text};
+  }}
+  /* Floating Editorial Selection Bar */
+  #agora-sel-bar {{
+    position: fixed;
+    display: none;
+    z-index: 9998;
+    background: #141E26;
+    color: #ECE6DA;
+    border: 1px solid #C8AE78;
+    border-radius: 10px;
+    padding: 5px 8px;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.45);
+    font-family: "Segoe UI", sans-serif;
+    font-size: 12px;
+    align-items: center;
+    gap: 6px;
+    user-select: none;
+  }}
+  #agora-sel-bar button {{
+    background: transparent;
+    color: #ECE6DA;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 4px 7px;
+    cursor: pointer;
+    font-size: 12px;
+    font-weight: 600;
+  }}
+  #agora-sel-bar button:hover {{
+    background: #223340;
+    border-color: #C8AE78;
+  }}
+  #agora-sel-bar .dot {{
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    padding: 0;
+    border: 1.5px solid #ECE6DA;
   }}
 </style>
 </head>
@@ -721,16 +785,66 @@ def build_reader_html_document(
       </article>
     </div>
   </div>
+  <div id="agora-sel-bar">
+    <button class="dot" style="background:#D4AF37" title="Subrayar Oro" data-hl="#D4AF37"></button>
+    <button class="dot" style="background:#3DA36F" title="Subrayar Esmeralda" data-hl="#3DA36F"></button>
+    <button class="dot" style="background:#4A90D9" title="Subrayar Cielo" data-hl="#4A90D9"></button>
+    <button class="dot" style="background:#D96B8A" title="Subrayar Rosa" data-hl="#D96B8A"></button>
+    <button data-act="translate" title="Traducir selección">🌐 Traducir</button>
+    <button data-act="rae" title="Buscar en RAE">📚 RAE</button>
+    <button data-act="wiki" title="Buscar en Wikipedia">🌍 Wiki</button>
+    <button data-act="card" title="Crear Tarjeta PNG de esta cita">🖼️ Tarjeta</button>
+  </div>
 <script>
 (function() {{
   const PAGINATED = {mode_flag};
+  const COLS_PER_SPREAD = {cols_per_spread};
   const GAP = {gap_px};
+  const SAVED_HL = {hl_json};
   const pageEl = document.getElementById('agora-page');
   const frameEl = document.getElementById('agora-frame');
+  const selBar = document.getElementById('agora-sel-bar');
   let curPage = 0;
   let totalPages = 1;
   let wheelLock = false;
   let lastNavAt = 0;
+  let lastSelectedText = '';
+
+  function toB64(str) {{
+    try {{ return btoa(unescape(encodeURIComponent(str))); }}
+    catch (e) {{ return ''; }}
+  }}
+
+  function paintHighlightText(needle, color) {{
+    if (!needle || needle.length < 2) return;
+    const walker = document.createTreeWalker(pageEl, NodeFilter.SHOW_TEXT);
+    const nodes = [];
+    while (walker.nextNode()) nodes.push(walker.currentNode);
+    const lowNeedle = needle.toLowerCase();
+    for (const node of nodes) {{
+      if (node.parentElement && node.parentElement.tagName === 'MARK') continue;
+      const idx = node.nodeValue.toLowerCase().indexOf(lowNeedle);
+      if (idx !== -1) {{
+        const range = document.createRange();
+        range.setStart(node, idx);
+        range.setEnd(node, idx + needle.length);
+        const mark = document.createElement('mark');
+        mark.className = 'agora-hl';
+        mark.style.backgroundColor = color + '44';
+        mark.style.borderBottom = '2px solid ' + color;
+        try {{
+          range.surroundContents(mark);
+          return;
+        }} catch (e) {{}}
+      }}
+    }}
+  }}
+
+  function applySavedHighlights() {{
+    for (const h of SAVED_HL) {{
+      paintHighlightText(h.text, h.color || '#D4AF37');
+    }}
+  }}
 
   function canNav() {{
     const now = Date.now();
@@ -739,16 +853,25 @@ def build_reader_html_document(
     return true;
   }}
 
-  function colWidth() {{
+  function frameInnerWidth() {{
     if (!frameEl) return Math.floor(Math.max(300, window.innerWidth - 64));
     const cs = window.getComputedStyle(frameEl);
     const padL = parseFloat(cs.paddingLeft) || 0;
     const padR = parseFloat(cs.paddingRight) || 0;
-    return Math.floor(Math.max(200, frameEl.clientWidth - padL - padR));
+    return Math.floor(Math.max(240, frameEl.clientWidth - padL - padR));
   }}
 
-  function stride() {{
-    return colWidth() + GAP;
+  function singleColWidth() {{
+    const iw = frameInnerWidth();
+    if (COLS_PER_SPREAD === 2) {{
+      return Math.floor(Math.max(180, (iw - GAP) / 2));
+    }}
+    return iw;
+  }}
+
+  function spreadStride() {{
+    const cw = singleColWidth();
+    return COLS_PER_SPREAD === 2 ? (cw * 2 + GAP * 2) : (cw + GAP);
   }}
 
   function recalc(preserveRatio) {{
@@ -761,13 +884,15 @@ def build_reader_html_document(
       return;
     }}
     const ratio = totalPages > 1 ? curPage / (totalPages - 1) : 0;
-    const cw = colWidth();
-    const s = cw + GAP;
-    pageEl.style.width = cw + 'px';
+    const iw = frameInnerWidth();
+    const cw = singleColWidth();
+    const s = spreadStride();
+    pageEl.style.width = iw + 'px';
     pageEl.style.columnWidth = cw + 'px';
     pageEl.style.columnGap = GAP + 'px';
     const sw = pageEl.scrollWidth;
-    totalPages = Math.max(1, Math.round((sw + GAP) / s));
+    const totalCols = Math.max(1, Math.round((sw + GAP) / (cw + GAP)));
+    totalPages = Math.max(1, Math.ceil(totalCols / COLS_PER_SPREAD));
     if (preserveRatio) {{
       curPage = Math.round(ratio * (totalPages - 1));
     }}
@@ -777,7 +902,7 @@ def build_reader_html_document(
 
   function applyTransform() {{
     if (PAGINATED) {{
-      const s = stride();
+      const s = spreadStride();
       pageEl.style.transform = 'translateX(' + (-curPage * s) + 'px)';
     }}
     notifyState();
@@ -788,14 +913,10 @@ def build_reader_html_document(
   }}
 
   function goToPage(idx) {{
-    if (idx < 0) {{
-      curPage = Math.max(0, totalPages - 1);
-    }} else {{
-      curPage = Math.max(0, Math.min(idx, totalPages - 1));
-    }}
-    if (PAGINATED) {{
-      applyTransform();
-    }} else {{
+    if (idx < 0) curPage = Math.max(0, totalPages - 1);
+    else curPage = Math.max(0, Math.min(idx, totalPages - 1));
+    if (PAGINATED) applyTransform();
+    else {{
       window.scrollTo({{ top: curPage * window.innerHeight * 0.9, behavior: 'instant' }});
       notifyState();
     }}
@@ -804,6 +925,7 @@ def build_reader_html_document(
 
   function nextPage() {{
     if (!canNav()) return {{ moved: true, page: curPage, total: totalPages }};
+    selBar.style.display = 'none';
     if (!PAGINATED) {{
       const maxY = document.documentElement.scrollHeight - window.innerHeight;
       if (window.scrollY < maxY - 12) {{
@@ -825,6 +947,7 @@ def build_reader_html_document(
 
   function prevPage() {{
     if (!canNav()) return {{ moved: true, page: curPage, total: totalPages }};
+    selBar.style.display = 'none';
     if (!PAGINATED) {{
       if (window.scrollY > 12) {{
         window.scrollBy({{ top: -Math.round(window.innerHeight * 0.88), behavior: 'smooth' }});
@@ -852,18 +975,60 @@ def build_reader_html_document(
       recalc(false);
       return;
     }}
-    // Reset transform to measure real column offset of target element
     pageEl.style.transition = 'none';
     pageEl.style.transform = 'translateX(0px)';
     const baseLeft = pageEl.getBoundingClientRect().left;
     const elLeft = el.getBoundingClientRect().left;
     const relX = Math.max(0, elLeft - baseLeft);
-    const s = stride();
+    const s = spreadStride();
     curPage = Math.max(0, Math.min(totalPages - 1, Math.floor((relX + 4) / s)));
     pageEl.style.transform = 'translateX(' + (-curPage * s) + 'px)';
-    requestAnimationFrame(() => {{ pageEl.style.transition = 'transform 140ms ease-out'; }});
+    requestAnimationFrame(() => {{ pageEl.style.transition = 'transform 150ms ease-out'; }});
     notifyState();
   }}
+
+  // Floating selection toolbar events
+  document.addEventListener('mouseup', () => {{
+    setTimeout(() => {{
+      const sel = window.getSelection();
+      const txt = sel ? sel.toString().trim() : '';
+      if (txt.length >= 2) {{
+        lastSelectedText = txt;
+        const rect = sel.getRangeAt(0).getBoundingClientRect();
+        selBar.style.display = 'flex';
+        const barW = selBar.offsetWidth || 320;
+        const left = Math.max(10, Math.min(window.innerWidth - barW - 10, rect.left + rect.width / 2 - barW / 2));
+        const top = Math.max(10, rect.top - 46);
+        selBar.style.left = left + 'px';
+        selBar.style.top = top + 'px';
+      }} else {{
+        selBar.style.display = 'none';
+      }}
+    }}, 15);
+  }});
+
+  selBar.addEventListener('mousedown', (e) => {{ e.preventDefault(); e.stopPropagation(); }});
+  selBar.addEventListener('click', (e) => {{
+    const btn = e.target.closest('button');
+    if (!btn || !lastSelectedText) return;
+    const hlColor = btn.getAttribute('data-hl');
+    const act = btn.getAttribute('data-act');
+    const b64 = toB64(lastSelectedText.slice(0, 600));
+    if (hlColor) {{
+      paintHighlightText(lastSelectedText, hlColor);
+      document.title = 'AGORA_HL:' + hlColor + ':' + b64 + ':' + Date.now();
+    }} else if (act === 'translate') {{
+      document.title = 'AGORA_TR:' + b64 + ':' + Date.now();
+    }} else if (act === 'rae') {{
+      document.title = 'AGORA_RAE:' + b64 + ':' + Date.now();
+    }} else if (act === 'wiki') {{
+      document.title = 'AGORA_WIKI:' + b64 + ':' + Date.now();
+    }} else if (act === 'card') {{
+      document.title = 'AGORA_CARD:' + b64 + ':' + Date.now();
+    }}
+    selBar.style.display = 'none';
+    window.getSelection().removeAllRanges();
+  }});
 
   window.__agora = {{
     recalc,
@@ -871,13 +1036,16 @@ def build_reader_html_document(
     nextPage,
     prevPage,
     goToAnchor,
-    getState: () => ({{ page: curPage, total: totalPages, paginated: PAGINATED }})
+    paintHighlightText,
+    getState: () => ({{ page: curPage, total: totalPages, paginated: PAGINATED, cols: COLS_PER_SPREAD }})
   }};
 
   window.addEventListener('resize', () => recalc(true));
-  window.addEventListener('load', () => setTimeout(() => recalc(false), 40));
+  window.addEventListener('load', () => {{
+    applySavedHighlights();
+    setTimeout(() => recalc(false), 45);
+  }});
 
-  // Mouse wheel page turning in Paginated mode
   if (PAGINATED) {{
     window.addEventListener('wheel', (e) => {{
       if (e.ctrlKey) return;
@@ -892,7 +1060,6 @@ def build_reader_html_document(
     window.addEventListener('scroll', () => recalc(false), {{ passive: true }});
   }}
 
-  // Keyboard navigation inside WebEngine focus
   window.addEventListener('keydown', (e) => {{
     if (e.key === 'ArrowRight' || e.key === 'PageDown' || (e.key === ' ' && !e.shiftKey)) {{
       e.preventDefault();
@@ -903,8 +1070,8 @@ def build_reader_html_document(
     }}
   }});
 
-  // Initial layout calculation
-  setTimeout(() => recalc(false), 20);
+  applySavedHighlights();
+  setTimeout(() => recalc(false), 25);
 }})();
 </script>
 </body>

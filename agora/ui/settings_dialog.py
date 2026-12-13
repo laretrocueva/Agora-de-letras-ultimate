@@ -383,17 +383,39 @@ class SettingsDialog(QDialog):
         al.addLayout(row1)
         lay.addWidget(grp_and)
 
-        grp_ext = QGroupBox("Importación de notas externas y mantenimiento")
-        el = QVBoxLayout(grp_ext)
-        btn_kindle = QPushButton("📑 Importar subrayados de Kindle (My Clippings.txt)…")
+        grp_ext = QGroupBox("IA sin spoilers (Gemini), Privacidad (PIN) y Actualizaciones")
+        ef = QFormLayout(grp_ext)
+
+        self.ed_gemini_key = QLineEdit(self.settings.get("gemini_api_key", ""))
+        self.ed_gemini_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.ed_gemini_key.setPlaceholderText("Opcional: clave gratuita de Google AI Studio (Gemini 2.5 Flash)")
+        ef.addRow("Clave API Gemini:", self.ed_gemini_key)
+
+        self.cmb_tr_lang = QComboBox()
+        for lbl, code in [("Español (ES)", "es"), ("English (EN)", "en"), ("Français (FR)", "fr"), ("Português (PT)", "pt"), ("Italiano (IT)", "it")]:
+            self.cmb_tr_lang.addItem(lbl, code)
+        tidx = self.cmb_tr_lang.findData(self.settings.get("translate_target_lang", "es"))
+        if tidx >= 0:
+            self.cmb_tr_lang.setCurrentIndex(tidx)
+        ef.addRow("Idioma del traductor:", self.cmb_tr_lang)
+
+        self.chk_updates = QCheckBox("Comprobar nuevas versiones en GitHub Releases al iniciar")
+        self.chk_updates.setChecked(bool(self.settings.get("check_updates_on_startup", True)))
+        ef.addRow(self.chk_updates)
+
+        pin_row = QHBoxLayout()
+        btn_set_pin = QPushButton("🔒 Configurar / Cambiar PIN de estanterías privadas")
+        btn_set_pin.clicked.connect(self._configure_private_pin)
+        btn_kindle = QPushButton("📑 Importar Kindle Clippings")
         btn_kindle.clicked.connect(self._import_kindle)
-        el.addWidget(btn_kindle)
-
-        btn_dups = QPushButton("🔍 Buscar posibles libros duplicados en la biblioteca")
+        btn_dups = QPushButton("🔍 Buscar duplicados")
         btn_dups.clicked.connect(self._check_duplicates)
-        el.addWidget(btn_dups)
-        lay.addWidget(grp_ext)
+        pin_row.addWidget(btn_set_pin)
+        pin_row.addWidget(btn_kindle)
+        pin_row.addWidget(btn_dups)
+        ef.addRow(pin_row)
 
+        lay.addWidget(grp_ext)
         lay.addStretch()
         return w
 
@@ -454,6 +476,26 @@ class SettingsDialog(QDialog):
                 f"Subrayados importados: {res['highlights']}\nMarcadores importados: {res['bookmarks']}",
             )
 
+    def _configure_private_pin(self) -> None:
+        import hashlib
+        from PySide6.QtWidgets import QInputDialog
+
+        pin, ok = QInputDialog.getText(
+            self,
+            "PIN de Estanterías Privadas",
+            "Introduce un nuevo PIN numérico (déjalo vacío para quitar el PIN):",
+            QLineEdit.EchoMode.Password,
+        )
+        if not ok:
+            return
+        if not pin.strip():
+            self.settings.set("private_shelf_pin_hash", "")
+            QMessageBox.information(self, "PIN eliminado", "Las estanterías privadas ya no requieren PIN.")
+            return
+        h = hashlib.sha256(pin.strip().encode("utf-8")).hexdigest()
+        self.settings.set("private_shelf_pin_hash", h)
+        QMessageBox.information(self, "PIN guardado", "PIN de estanterías privadas actualizado correctamente.")
+
     def _import_kindle(self) -> None:
         src, _ = QFileDialog.getOpenFileName(self, "Seleccionar My Clippings.txt", "", "Texto (*.txt)")
         if src:
@@ -509,6 +551,9 @@ class SettingsDialog(QDialog):
             "include_code_files": self.chk_include_code.isChecked(),
             "calibre_convert_path": self.ed_calibre.text().strip(),
             "archive_tool_path": self.ed_archive.text().strip(),
+            "gemini_api_key": self.ed_gemini_key.text().strip(),
+            "translate_target_lang": self.cmb_tr_lang.currentData() or "es",
+            "check_updates_on_startup": self.chk_updates.isChecked(),
         })
         self.settings_applied.emit()
 

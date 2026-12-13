@@ -1,15 +1,34 @@
-"""Universal Multi-Tab Reader with Split-View (Notes Studio OR Dual Document) and Comic/Manga Pro Mode."""
+"""Universal Multi-Tab Reader v2.0 with Open Book 2-Page, Persistent Visual Highlights,
+Floating Selection Bar, Comic Loupe & Auto-Crop, Thumbnail Strip, Spoiler-Free AI Studio,
+Audiobook TTS + Offline Ambient Mixer + Pomodoro, and Dual-Document Split View!
+"""
 
 from __future__ import annotations
 
+import base64
 import json
 import tempfile
+import urllib.parse
+import webbrowser
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QEvent, QSize, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QImage, QKeySequence, QPixmap, QShortcut, QTransform
+from bs4 import BeautifulSoup
+from PySide6.QtCore import QEvent, QPoint, QRect, QSize, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtGui import (
+    QColor,
+    QIcon,
+    QImage,
+    QKeySequence,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+    QShortcut,
+    QTransform,
+)
 from PySide6.QtWidgets import (
+    QApplication,
     QComboBox,
     QFileDialog,
     QFrame,
@@ -17,6 +36,7 @@ from PySide6.QtWidgets import (
     QInputDialog,
     QLabel,
     QLineEdit,
+    QListView,
     QListWidget,
     QListWidgetItem,
     QMessageBox,
@@ -24,7 +44,6 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSlider,
-    QSpinBox,
     QSplitter,
     QTabWidget,
     QTextBrowser,
@@ -41,6 +60,14 @@ except Exception:
     QWebEngineView = None
     HAS_WEBENGINE = False
 
+from ..core.ai_studio import (
+    generate_hasta_aqui_summary,
+    generate_podcast_script,
+    generate_xray_characters,
+    translate_text_instant,
+)
+from ..core.audio_ambient import AMBIENT_CHANNELS, TTS_VOICES, AmbientSoundMixer, AudiobookTtsController
+from ..core.card_generator import generate_quote_card_png
 from ..core.database import LibraryDatabase
 from ..core.settings import SettingsManager
 from ..core.sync_backup import export_book_notes_markdown
@@ -58,21 +85,128 @@ HIGHLIGHT_COLORS = [
 ]
 
 
+# ----------------------------------------------------------------------
+# Interactive Magnifying Loupe Label for Comics & PDFs
+# ----------------------------------------------------------------------
+class LoupePageLabel(QLabel):
+    """QLabel with an optional circular gold-rimmed 2.4x magnifying loupe on hover/drag."""
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setMouseTracking(True)
+        self._loupe_enabled = False
+        self._mouse_pos: QPoint | None = None
+        self._source_pixmap: QPixmap | None = None
+
+    def set_loupe_enabled(self, enabled: bool) -> None:
+        self._loupe_enabled = enabled
+        self.setCursor(Qt.CursorShape.CrossCursor if enabled else Qt.CursorShape.ArrowCursor)
+        self.update()
+
+    def set_page_pixmap(self, display_pix: QPixmap, source_pix: QPixmap | None = None) -> None:
+        self._source_pixmap = source_pix or display_pix
+        self.setPixmap(display_pix)
+        self.update()
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._loupe_enabled:
+            self._mouse_pos = event.position().toPoint()
+            self.update()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._mouse_pos = None
+        if self._loupe_enabled:
+            self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        if not self._loupe_enabled or self._mouse_pos is None or self._source_pixmap is None:
+            return
+        disp = self.pixmap()
+        if disp is None or disp.isNull():
+            return
+
+        # Compute displayed pixmap rect inside label
+        ox = (self.width() - disp.width()) // 2
+        oy = (self.height() - disp.height()) // 2
+        mx, my = self._mouse_pos.x(), self._mouse_pos.y()
+        if not (ox <= mx <= ox + disp.width() and oy <= my <= oy + disp.height()):
+            return
+
+        rel_x = (mx - ox) / max(1, disp.width())
+        rel_y = (my - oy) / max(1, disp.height())
+
+        radius = 95
+        zoom_factor = 2.35
+        src = self._source_pixmap
+        crop_w = max(24, int((radius * 2) / zoom_factor * (src.width() / max(1, disp.width()))))
+        crop_h = max(24, int((radius * 2) / zoom_factor * (src.height() / max(1, disp.height()))))
+        sx = int(rel_x * src.width()) - crop_w // 2
+        sy = int(rel_y * src.height()) - crop_h // 2
+        sx = max(0, min(src.width() - crop_w, sx))
+        sy = max(0, min(src.height() - crop_h, sy))
+
+        patch = src.copy(QRect(sx, sy, crop_w, crop_h)).scaled(
+            radius * 2, radius * 2,
+            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        lens_rect = QRect(mx - radius, my - radius, radius * 2, radius * 2)
+        clip = QPainterPath()
+        clip.addEllipse(lens_rect)
+        painter.setClipPath(clip)
+        painter.drawPixmap(lens_rect.topLeft(), patch)
+        painter.setClipping(False)
+        pen = QPen(QColor("#C8AE78"))
+        pen.setWidth(3)
+        painter.setPen(pen)
+        painter.drawEllipse(lens_rect)
+        painter.end()
+
+
+# ----------------------------------------------------------------------
+# Background Worker for AI Studio & Translation
+# ----------------------------------------------------------------------
+class _AiTaskWorker(QThread):
+    done = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, fn):
+        super().__init__()
+        self._fn = fn
+
+    def run(self) -> None:
+        try:
+            res = self._fn()
+            self.done.emit(str(res or ""))
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+# ----------------------------------------------------------------------
+# Universal Document Pane v2.0
+# ----------------------------------------------------------------------
 class DocumentPane(QWidget):
-    """Self-contained reader pane capable of rendering ANY reflowable or paged/comic document.
+    """Self-contained v2 reader pane for ANY reflowable or paged/comic document."""
 
-    Can be used as the primary document viewer OR instantiated a second time for side-by-side split view!
-    """
-
-    progress_changed = Signal(int, int, int, float)  # chapter_idx, page_idx, total_items, pct
-    quote_captured = Signal(str, int, str)           # selected_text, loc_idx, loc_title
+    progress_changed = Signal(int, int, int, float)          # chapter_idx, page_idx, total_items, pct
+    quote_captured = Signal(str, int, str, str)              # text, loc_idx, loc_title, color_hex
     bookmark_requested = Signal(int, str, int, float, str)
+    quote_card_requested = Signal(str)
 
     def __init__(
         self,
         file_path: Path,
         settings: SettingsManager,
         *,
+        db: LibraryDatabase | None = None,
+        book_id: int | None = None,
         initial_chapter: int = 0,
         initial_page: int = 0,
         is_secondary: bool = False,
@@ -81,9 +215,11 @@ class DocumentPane(QWidget):
         super().__init__(parent)
         self.file_path = Path(file_path)
         self.settings = settings
+        self.db = db
+        self.book_id = book_id
         self.is_secondary = is_secondary
 
-        # Local reader state initialized from global settings
+        # Reflowable settings
         self.reader_theme_key = settings.get("reader_theme", "inherit")
         self.font_family = settings.get("reader_font_family", "Georgia")
         self.font_size = int(settings.get("reader_font_size", 18))
@@ -92,10 +228,11 @@ class DocumentPane(QWidget):
         self.max_width = int(settings.get("reader_max_width", 860))
         self.text_align = settings.get("reader_text_align", "justify")
         self.bionic_mode = bool(settings.get("reader_bionic_mode", False))
-        self.paginated_mode = bool(settings.get("reader_paginated", True))
+        self.layout_mode = str(settings.get("reader_layout_mode", "paginated"))  # paginated | two_page | scroll
+        self.paginated_mode = self.layout_mode != "scroll"
         self.warm_filter = int(settings.get("reader_warm_filter", 0))
 
-        # Reflowable pagination & local-file render state
+        # Local-file render & pagination state
         self._render_dir = tempfile.TemporaryDirectory(prefix="agora_view_")
         self._render_seq = 0
         self._loaded_chapter: int | None = None
@@ -103,10 +240,11 @@ class DocumentPane(QWidget):
         self._pages_in_chapter = 1
         self._pending_page_in_chapter = max(0, initial_page)
         self._pending_anchor = ""
+        self._translate_worker: _AiTaskWorker | None = None
 
-        # Paged / Comic Pro state
+        # Paged / Comic Pro settings
         self.comic_layout = settings.get("comic_layout", "single")      # single | double | manga_rtl
-        self.fit_mode = settings.get("comic_fit_mode", "fit_page")      # fit_page | fit_width | fit_height | original
+        self.fit_mode = settings.get("comic_fit_mode", "fit_page")
         self.zoom = 1.0
         self.rotation = 0
         self.brightness = float(settings.get("comic_brightness", 1.0))
@@ -114,7 +252,10 @@ class DocumentPane(QWidget):
         self.gamma = float(settings.get("comic_gamma", 1.0))
         self.sharpen = bool(settings.get("comic_sharpen", False))
         self.invert_colors = bool(settings.get("comic_invert_colors", False))
+        self.auto_crop = bool(settings.get("comic_auto_crop", False))
+        self.loupe_enabled = False
         self.pdf_dpi = int(settings.get("pdf_render_dpi", 160))
+        self._thumbs_loaded = False
 
         self.current_chapter = max(0, initial_chapter)
         self.current_page = max(0, initial_page)
@@ -153,7 +294,7 @@ class DocumentPane(QWidget):
         bar.setObjectName("TopBar")
         bar_lay = QHBoxLayout(bar)
         bar_lay.setContentsMargins(10, 6, 10, 6)
-        bar_lay.setSpacing(6)
+        bar_lay.setSpacing(5)
 
         self.btn_toc = QPushButton("☰ Índice")
         self.btn_toc.setObjectName("GhostButton")
@@ -164,31 +305,31 @@ class DocumentPane(QWidget):
 
         if self.engine.mode == "reflowable":
             self.btn_prev_ch = QPushButton("⏮")
-            self.btn_prev_ch.setFixedWidth(32)
+            self.btn_prev_ch.setFixedWidth(30)
             self.btn_prev_ch.setToolTip("Capítulo anterior")
             self.btn_prev_ch.clicked.connect(self.go_prev_chapter)
             bar_lay.addWidget(self.btn_prev_ch)
 
         self.btn_prev = QPushButton("◀")
-        self.btn_prev.setFixedWidth(34)
+        self.btn_prev.setFixedWidth(32)
         self.btn_prev.setToolTip("Página anterior (← / RePág)")
         self.btn_prev.clicked.connect(self.go_prev)
         bar_lay.addWidget(self.btn_prev)
 
         self.cmb_loc = QComboBox()
-        self.cmb_loc.setMinimumWidth(140)
-        self.cmb_loc.setMaximumWidth(250)
+        self.cmb_loc.setMinimumWidth(130)
+        self.cmb_loc.setMaximumWidth(230)
         bar_lay.addWidget(self.cmb_loc)
 
         self.btn_next = QPushButton("▶")
-        self.btn_next.setFixedWidth(34)
+        self.btn_next.setFixedWidth(32)
         self.btn_next.setToolTip("Página siguiente (→ / AvPág / Espacio)")
         self.btn_next.clicked.connect(self.go_next)
         bar_lay.addWidget(self.btn_next)
 
         if self.engine.mode == "reflowable":
             self.btn_next_ch = QPushButton("⏭")
-            self.btn_next_ch.setFixedWidth(32)
+            self.btn_next_ch.setFixedWidth(30)
             self.btn_next_ch.setToolTip("Capítulo siguiente")
             self.btn_next_ch.clicked.connect(self.go_next_chapter)
             bar_lay.addWidget(self.btn_next_ch)
@@ -207,8 +348,8 @@ class DocumentPane(QWidget):
         bar_lay.addWidget(self.btn_bookmark)
 
         self.ed_search = QLineEdit()
-        self.ed_search.setPlaceholderText("Buscar en texto…")
-        self.ed_search.setMaximumWidth(165)
+        self.ed_search.setPlaceholderText("Buscar…")
+        self.ed_search.setMaximumWidth(145)
         self.ed_search.returnPressed.connect(self._run_search)
         bar_lay.addWidget(self.ed_search)
 
@@ -218,11 +359,10 @@ class DocumentPane(QWidget):
         self.inner_split = QSplitter(Qt.Orientation.Horizontal)
         root.addWidget(self.inner_split, 1)
 
-        # Left TOC + Search panel
         self.toc_panel = QFrame()
         self.toc_panel.setObjectName("Sidebar")
-        self.toc_panel.setMinimumWidth(190)
-        self.toc_panel.setMaximumWidth(310)
+        self.toc_panel.setMinimumWidth(185)
+        self.toc_panel.setMaximumWidth(300)
         toc_lay = QVBoxLayout(self.toc_panel)
         toc_lay.setContentsMargins(6, 6, 6, 6)
         toc_lay.setSpacing(6)
@@ -258,9 +398,15 @@ class DocumentPane(QWidget):
                 self.text_browser.setOpenExternalLinks(True)
                 self.inner_split.addWidget(self.text_browser)
             self.paged_scroll = None
+            self.thumb_strip = None
         else:
             self.web_view = None
             self.text_browser = None
+            paged_wrap = QWidget()
+            pw_lay = QVBoxLayout(paged_wrap)
+            pw_lay.setContentsMargins(0, 0, 0, 0)
+            pw_lay.setSpacing(0)
+
             self.paged_scroll = QScrollArea()
             self.paged_scroll.setWidgetResizable(True)
             self.paged_scroll.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -273,18 +419,32 @@ class DocumentPane(QWidget):
             self.page_holder_lay.setContentsMargins(14, 14, 14, 14)
             self.page_holder_lay.setSpacing(8)
 
-            self.lbl_page_left = QLabel()
-            self.lbl_page_left.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.lbl_page_right = QLabel()
-            self.lbl_page_right.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.lbl_page_left = LoupePageLabel()
+            self.lbl_page_right = LoupePageLabel()
             self.lbl_page_right.hide()
             self.page_holder_lay.addWidget(self.lbl_page_left)
             self.page_holder_lay.addWidget(self.lbl_page_right)
 
             self.paged_scroll.setWidget(self.page_holder)
-            self.inner_split.addWidget(self.paged_scroll)
+            pw_lay.addWidget(self.paged_scroll, 1)
 
-        self.inner_split.setSizes([220, 900])
+            # Bottom horizontal Thumbnail Strip (toggleable!)
+            self.thumb_strip = QListWidget()
+            self.thumb_strip.setViewMode(QListView.ViewMode.IconMode)
+            self.thumb_strip.setFlow(QListView.Flow.LeftToRight)
+            self.thumb_strip.setWrapping(False)
+            self.thumb_strip.setIconSize(QSize(68, 96))
+            self.thumb_strip.setGridSize(QSize(84, 118))
+            self.thumb_strip.setFixedHeight(130)
+            self.thumb_strip.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+            self.thumb_strip.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            self.thumb_strip.itemClicked.connect(self._on_thumb_clicked)
+            self.thumb_strip.setVisible(False)
+            pw_lay.addWidget(self.thumb_strip)
+
+            self.inner_split.addWidget(paged_wrap)
+
+        self.inner_split.setSizes([215, 920])
 
         # ---- Bottom Reader Status Bar ----
         status = QFrame()
@@ -304,13 +464,23 @@ class DocumentPane(QWidget):
 
     def _build_reflowable_controls(self, bar_lay: QHBoxLayout) -> None:
         btn_smaller = QPushButton("A-")
-        btn_smaller.setFixedWidth(34)
+        btn_smaller.setFixedWidth(32)
         btn_smaller.clicked.connect(lambda: self._adjust_font(-2))
         btn_bigger = QPushButton("A+")
-        btn_bigger.setFixedWidth(34)
+        btn_bigger.setFixedWidth(32)
         btn_bigger.clicked.connect(lambda: self._adjust_font(2))
         bar_lay.addWidget(btn_smaller)
         bar_lay.addWidget(btn_bigger)
+
+        self.cmb_read_layout = QComboBox()
+        self.cmb_read_layout.addItem("📄 1 Página", "paginated")
+        self.cmb_read_layout.addItem("📖 Libro Abierto (2 Pág.)", "two_page")
+        self.cmb_read_layout.addItem("📜 Scroll Continuo", "scroll")
+        lidx = self.cmb_read_layout.findData(self.layout_mode)
+        if lidx >= 0:
+            self.cmb_read_layout.setCurrentIndex(lidx)
+        self.cmb_read_layout.currentIndexChanged.connect(self._on_read_layout_changed)
+        bar_lay.addWidget(self.cmb_read_layout)
 
         self.cmb_rtheme = QComboBox()
         self.cmb_rtheme.addItem("Tema: App", "inherit")
@@ -322,14 +492,6 @@ class DocumentPane(QWidget):
         self.cmb_rtheme.currentIndexChanged.connect(self._on_reader_theme_changed)
         bar_lay.addWidget(self.cmb_rtheme)
 
-        self.btn_paginated = QPushButton("📄 Paginado" if self.paginated_mode else "📜 Scroll")
-        self.btn_paginated.setObjectName("GhostButton")
-        self.btn_paginated.setCheckable(True)
-        self.btn_paginated.setChecked(self.paginated_mode)
-        self.btn_paginated.setToolTip("Alternar entre lectura paginada (página a página) y scroll continuo")
-        self.btn_paginated.clicked.connect(self._toggle_paginated)
-        bar_lay.addWidget(self.btn_paginated)
-
         self.btn_bionic = QPushButton("Biónica")
         self.btn_bionic.setObjectName("GhostButton")
         self.btn_bionic.setCheckable(True)
@@ -337,12 +499,6 @@ class DocumentPane(QWidget):
         self.btn_bionic.setToolTip("Lectura Biónica: resalta el inicio de cada palabra")
         self.btn_bionic.clicked.connect(self._toggle_bionic)
         bar_lay.addWidget(self.btn_bionic)
-
-        btn_quote = QPushButton("❝ Citar selección")
-        btn_quote.setObjectName("GhostButton")
-        btn_quote.setToolTip("Guarda el texto seleccionado en el Cuaderno de Citas")
-        btn_quote.clicked.connect(self._capture_selected_quote)
-        bar_lay.addWidget(btn_quote)
 
     def _build_paged_controls(self, bar_lay: QHBoxLayout) -> None:
         self.cmb_layout = QComboBox()
@@ -367,31 +523,53 @@ class DocumentPane(QWidget):
         bar_lay.addWidget(self.cmb_fit)
 
         btn_zo = QPushButton("−")
-        btn_zo.setFixedWidth(30)
+        btn_zo.setFixedWidth(28)
         btn_zo.clicked.connect(lambda: self._adjust_zoom(-0.15))
         btn_zi = QPushButton("+")
-        btn_zi.setFixedWidth(30)
+        btn_zi.setFixedWidth(28)
         btn_zi.clicked.connect(lambda: self._adjust_zoom(0.15))
         bar_lay.addWidget(btn_zo)
         bar_lay.addWidget(btn_zi)
 
         btn_rot = QPushButton("↻")
-        btn_rot.setFixedWidth(32)
+        btn_rot.setFixedWidth(30)
         btn_rot.setToolTip("Rotar 90°")
         btn_rot.clicked.connect(self._rotate_90)
         bar_lay.addWidget(btn_rot)
 
-        self.btn_invert = QPushButton("🌙 Noche")
+        self.btn_loupe = QPushButton("🔍 Lupa")
+        self.btn_loupe.setObjectName("GhostButton")
+        self.btn_loupe.setCheckable(True)
+        self.btn_loupe.setToolTip("Lupa circular interactiva 2.4x sobre el cómic/PDF")
+        self.btn_loupe.clicked.connect(self._toggle_loupe)
+        bar_lay.addWidget(self.btn_loupe)
+
+        self.btn_crop = QPushButton("✂ Recorte")
+        self.btn_crop.setObjectName("GhostButton")
+        self.btn_crop.setCheckable(True)
+        self.btn_crop.setChecked(self.auto_crop)
+        self.btn_crop.setToolTip("Recortar automáticamente márgenes blancos de escaneos")
+        self.btn_crop.clicked.connect(self._toggle_auto_crop)
+        bar_lay.addWidget(self.btn_crop)
+
+        self.btn_thumbs = QPushButton("🎞️")
+        self.btn_thumbs.setObjectName("GhostButton")
+        self.btn_thumbs.setCheckable(True)
+        self.btn_thumbs.setToolTip("Mostrar tira inferior de miniaturas")
+        self.btn_thumbs.clicked.connect(self._toggle_thumbs)
+        bar_lay.addWidget(self.btn_thumbs)
+
+        self.btn_invert = QPushButton("🌙")
         self.btn_invert.setObjectName("GhostButton")
         self.btn_invert.setCheckable(True)
         self.btn_invert.setChecked(self.invert_colors)
-        self.btn_invert.setToolTip("Invertir colores para lectura nocturna de PDF/Manga")
+        self.btn_invert.setToolTip("Invertir colores para lectura nocturna")
         self.btn_invert.clicked.connect(self._toggle_invert)
         bar_lay.addWidget(self.btn_invert)
 
-        btn_txt = QPushButton("📝 Texto")
+        btn_txt = QPushButton("📝")
         btn_txt.setObjectName("GhostButton")
-        btn_txt.setToolTip("Ver/citar texto extraído de la página PDF")
+        btn_txt.setToolTip("Extraer texto / citar de esta página PDF")
         btn_txt.clicked.connect(self._extract_page_text_quote)
         bar_lay.addWidget(btn_txt)
 
@@ -424,6 +602,13 @@ class DocumentPane(QWidget):
         self.cmb_loc.blockSignals(False)
         self.cmb_loc.currentIndexChanged.connect(self._on_combo_loc_changed)
 
+    def get_current_plain_text(self) -> str:
+        """Extract plain text of the currently visible chapter or PDF page (for TTS)."""
+        if self.engine.mode == "reflowable":
+            raw = self.engine.get_chapter_html(self.current_chapter)
+            return BeautifulSoup(raw, "html.parser").get_text(" ", strip=True)
+        return self.engine.get_page_text(self.current_page).strip()
+
     # ------------------------------------------------------------------
     # Rendering & Navigation
     # ------------------------------------------------------------------
@@ -441,6 +626,7 @@ class DocumentPane(QWidget):
         self.contrast = float(self.settings.get("comic_contrast", 1.0))
         self.gamma = float(self.settings.get("comic_gamma", 1.0))
         self.sharpen = bool(self.settings.get("comic_sharpen", False))
+        self.auto_crop = bool(self.settings.get("comic_auto_crop", False))
         self.pdf_dpi = int(self.settings.get("pdf_render_dpi", 160))
         self._render_current()
 
@@ -467,13 +653,20 @@ class DocumentPane(QWidget):
             "reader_max_width": self.max_width,
             "reader_text_align": self.text_align,
             "reader_warm_filter": self.warm_filter,
-            "reader_paginated": self.paginated_mode,
+            "reader_layout_mode": self.layout_mode,
         })
-        full_html = build_reader_html_document(body, pal, cfg, paginated=self.paginated_mode)
+
+        chapter_hls = (
+            self.db.list_highlights_for_chapter(self.book_id, self.current_chapter)
+            if (self.db is not None and self.book_id is not None)
+            else []
+        )
+        full_html = build_reader_html_document(
+            body, pal, cfg, layout_mode=self.layout_mode, highlights=chapter_hls
+        )
         self._loaded_chapter = self.current_chapter
 
         if self.web_view is not None:
-            # Load via local temp HTML file to completely bypass Chromium's 2MB setHtml() limit!
             self._render_seq += 1
             html_file = Path(self._render_dir.name) / f"chapter_{self._render_seq}.html"
             html_file.write_text(full_html, encoding="utf-8")
@@ -494,7 +687,9 @@ class DocumentPane(QWidget):
         frac = (cur_p + 1) / pages_ch
         pct = min(100.0, ((self.current_chapter + frac) / total_ch) * 100.0)
         ch_title = self.engine.get_chapter_title(self.current_chapter)
-        mode_tag = "Paginado" if self.paginated_mode else "Scroll"
+        mode_tag = {"paginated": "Paginado", "two_page": "Libro Abierto", "scroll": "Scroll"}.get(
+            self.layout_mode, "Paginado"
+        )
         self.lbl_status_left.setText(f"{self.engine.metadata.title}  ·  {ch_title}  [{mode_tag}]")
         self.lbl_status_right.setText(
             f"Pág. {cur_p + 1}/{pages_ch}  ·  Cap. {self.current_chapter + 1}/{total_ch}  ({pct:.0f}%)"
@@ -521,18 +716,25 @@ class DocumentPane(QWidget):
         if anchor:
             js_anchor = json.dumps(anchor)
             QTimer.singleShot(
-                70,
+                75,
                 lambda a=js_anchor: self.web_view.page().runJavaScript(
                     f"if (window.__agora) {{ window.__agora.recalc(false); window.__agora.goToAnchor({a}); }}"
                 ),
             )
         elif target_page != 0:
             QTimer.singleShot(
-                70,
+                75,
                 lambda p=target_page: self.web_view.page().runJavaScript(
                     f"if (window.__agora) {{ window.__agora.recalc(false); window.__agora.goToPage({p}); }}"
                 ),
             )
+
+    @staticmethod
+    def _decode_b64(b64_str: str) -> str:
+        try:
+            return base64.b64decode(b64_str).decode("utf-8", errors="replace").strip()
+        except Exception:
+            return ""
 
     def _on_web_title_changed(self, title: str) -> None:
         if not title:
@@ -555,9 +757,53 @@ class DocumentPane(QWidget):
         elif title.startswith("AGORA_PREV:"):
             if self.current_chapter > 0:
                 self.current_chapter -= 1
-                self._pending_page_in_chapter = -1  # Land on LAST page of previous chapter!
+                self._pending_page_in_chapter = -1
                 self._pending_anchor = ""
                 self._render_reflowable()
+        elif title.startswith("AGORA_HL:"):
+            parts = title.split(":")
+            if len(parts) >= 3:
+                color = parts[1]
+                txt = self._decode_b64(parts[2])
+                if txt:
+                    self.quote_captured.emit(
+                        txt, self.current_chapter, self.engine.get_chapter_title(self.current_chapter), color
+                    )
+        elif title.startswith("AGORA_TR:"):
+            parts = title.split(":")
+            if len(parts) >= 2:
+                txt = self._decode_b64(parts[1])
+                if txt:
+                    self._show_instant_translation(txt)
+        elif title.startswith("AGORA_RAE:"):
+            parts = title.split(":")
+            if len(parts) >= 2:
+                txt = self._decode_b64(parts[1]).split()[0] if self._decode_b64(parts[1]) else ""
+                if txt:
+                    webbrowser.open(f"https://dle.rae.es/{urllib.parse.quote(txt)}")
+        elif title.startswith("AGORA_WIKI:"):
+            parts = title.split(":")
+            if len(parts) >= 2:
+                txt = self._decode_b64(parts[1])
+                if txt:
+                    webbrowser.open(f"https://es.wikipedia.org/wiki/Special:Search?search={urllib.parse.quote(txt)}")
+        elif title.startswith("AGORA_CARD:"):
+            parts = title.split(":")
+            if len(parts) >= 2:
+                txt = self._decode_b64(parts[1])
+                if txt:
+                    self.quote_card_requested.emit(txt)
+
+    def _show_instant_translation(self, text: str) -> None:
+        target = self.settings.get("translate_target_lang", "es")
+        self.lbl_status_left.setText("🌐 Traduciendo selección…")
+        self._translate_worker = _AiTaskWorker(lambda: translate_text_instant(text, target_lang=target))
+        self._translate_worker.done.connect(
+            lambda res: QMessageBox.information(
+                self, "🌐 Traductor instantáneo", f"<b>Original:</b><br/>{text[:260]}<br/><br/><b>Traducción ({target.upper()}):</b><br/>{res}"
+            )
+        )
+        self._translate_worker.start()
 
     def _render_paged(self) -> None:
         total = self.engine.get_page_count()
@@ -573,35 +819,36 @@ class DocumentPane(QWidget):
         p1_idx = self.current_page
         p2_idx = self.current_page + 1 if is_dual else -1
 
-        pix1 = self._render_single_pixmap(p1_idx, half_width=is_dual)
-        pix2 = self._render_single_pixmap(p2_idx, half_width=True) if is_dual else None
+        disp1, src1 = self._render_single_pixmap(p1_idx, half_width=is_dual)
+        disp2, src2 = self._render_single_pixmap(p2_idx, half_width=True) if is_dual else (None, None)
 
-        if is_dual and pix2 is not None:
+        if is_dual and disp2 is not None:
             if self.comic_layout == "manga_rtl":
-                # Manga RTL: right page is first, left page is next!
-                self.lbl_page_left.setPixmap(pix2)
-                self.lbl_page_right.setPixmap(pix1)
+                self.lbl_page_left.set_page_pixmap(disp2, src2)
+                self.lbl_page_right.set_page_pixmap(disp1, src1)
             else:
-                self.lbl_page_left.setPixmap(pix1)
-                self.lbl_page_right.setPixmap(pix2)
+                self.lbl_page_left.set_page_pixmap(disp1, src1)
+                self.lbl_page_right.set_page_pixmap(disp2, src2)
             self.lbl_page_right.show()
         else:
-            self.lbl_page_left.setPixmap(pix1)
+            self.lbl_page_left.set_page_pixmap(disp1, src1)
             self.lbl_page_right.hide()
 
         self.cmb_loc.blockSignals(True)
         self.cmb_loc.setCurrentIndex(self.current_page)
         self.cmb_loc.blockSignals(False)
 
-        pct = ((self.current_page + (2 if is_dual else 1)) / total) * 100.0
-        pct = min(100.0, pct)
+        pct = min(100.0, ((self.current_page + (2 if is_dual else 1)) / total) * 100.0)
         span = f"{self.current_page + 1}-{self.current_page + 2}" if is_dual else f"{self.current_page + 1}"
         mode_lbl = {"single": "Simple", "double": "Doble", "manga_rtl": "Manga RTL"}[self.comic_layout]
-        self.lbl_status_left.setText(f"{self.engine.metadata.title}  ·  Vista {mode_lbl}  ·  Zoom {int(self.zoom * 100)}%")
+        crop_lbl = " · Recorte" if self.auto_crop else ""
+        self.lbl_status_left.setText(
+            f"{self.engine.metadata.title}  ·  {mode_lbl}{crop_lbl}  ·  Zoom {int(self.zoom * 100)}%"
+        )
         self.lbl_status_right.setText(f"Pág. {span} / {total}  ({pct:.0f}%)")
         self.progress_changed.emit(0, self.current_page, total, pct)
 
-    def _render_single_pixmap(self, page_index: int, half_width: bool = False) -> QPixmap:
+    def _render_single_pixmap(self, page_index: int, half_width: bool = False) -> tuple[QPixmap, QPixmap]:
         raw = self.engine.render_page_bytes(
             page_index,
             dpi=self.pdf_dpi,
@@ -611,37 +858,61 @@ class DocumentPane(QWidget):
             gamma=self.gamma,
             sharpen=self.sharpen,
             invert=self.invert_colors,
+            auto_crop=self.auto_crop,
         )
         if not raw:
-            return QPixmap()
+            return QPixmap(), QPixmap()
         img = QImage.fromData(raw)
-        pix = QPixmap.fromImage(img)
+        src_pix = QPixmap.fromImage(img)
         if self.rotation % 360 != 0:
-            pix = pix.transformed(QTransform().rotate(self.rotation), Qt.TransformationMode.SmoothTransformation)
+            src_pix = src_pix.transformed(QTransform().rotate(self.rotation), Qt.TransformationMode.SmoothTransformation)
 
         vp = self.paged_scroll.viewport().size()
         avail_w = max(240, (vp.width() - 40) // (2 if half_width else 1))
         avail_h = max(240, vp.height() - 32)
 
         if self.fit_mode == "fit_page":
-            target_w = int(avail_w * self.zoom)
-            target_h = int(avail_h * self.zoom)
-            return pix.scaled(target_w, target_h, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-        if self.fit_mode == "fit_width":
-            target_w = int(avail_w * self.zoom)
-            return pix.scaledToWidth(target_w, Qt.TransformationMode.SmoothTransformation)
-        if self.fit_mode == "fit_height":
-            target_h = int(avail_h * self.zoom)
-            return pix.scaledToHeight(target_h, Qt.TransformationMode.SmoothTransformation)
-        # original
-        if abs(self.zoom - 1.0) > 0.02:
-            return pix.scaled(
-                int(pix.width() * self.zoom),
-                int(pix.height() * self.zoom),
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
+            disp = src_pix.scaled(
+                int(avail_w * self.zoom), int(avail_h * self.zoom),
+                Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation,
             )
-        return pix
+        elif self.fit_mode == "fit_width":
+            disp = src_pix.scaledToWidth(int(avail_w * self.zoom), Qt.TransformationMode.SmoothTransformation)
+        elif self.fit_mode == "fit_height":
+            disp = src_pix.scaledToHeight(int(avail_h * self.zoom), Qt.TransformationMode.SmoothTransformation)
+        else:
+            disp = (
+                src_pix.scaled(
+                    int(src_pix.width() * self.zoom), int(src_pix.height() * self.zoom),
+                    Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation,
+                )
+                if abs(self.zoom - 1.0) > 0.02
+                else src_pix
+            )
+        return disp, src_pix
+
+    def _populate_thumbnails(self) -> None:
+        if self._thumbs_loaded or self.thumb_strip is None:
+            return
+        self._thumbs_loaded = True
+        total = min(self.engine.get_page_count(), 120)
+        self.thumb_strip.clear()
+        for p in range(total):
+            raw = self.engine.render_page_bytes(p, dpi=60, zoom=0.5)
+            icon = QIcon()
+            if raw:
+                pix = QPixmap.fromImage(QImage.fromData(raw)).scaled(
+                    68, 96, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
+                )
+                icon = QIcon(pix)
+            it = QListWidgetItem(icon, f"{p + 1}")
+            it.setData(Qt.ItemDataRole.UserRole, p)
+            self.thumb_strip.addItem(it)
+
+    def _on_thumb_clicked(self, item: QListWidgetItem) -> None:
+        p = int(item.data(Qt.ItemDataRole.UserRole))
+        self.current_page = p
+        self._render_paged()
 
     def go_prev_chapter(self) -> None:
         if self.engine.mode == "reflowable" and self.current_chapter > 0:
@@ -691,11 +962,7 @@ class DocumentPane(QWidget):
 
     def jump_to(self, chapter_idx: int, page_idx: int, anchor: str = "") -> None:
         if self.engine.mode == "reflowable":
-            if (
-                anchor
-                and self._loaded_chapter == chapter_idx
-                and self.web_view is not None
-            ):
+            if anchor and self._loaded_chapter == chapter_idx and self.web_view is not None:
                 js_anchor = json.dumps(anchor)
                 self.web_view.page().runJavaScript(
                     f"if (window.__agora) window.__agora.goToAnchor({js_anchor});"
@@ -718,10 +985,7 @@ class DocumentPane(QWidget):
         data = item.data(Qt.ItemDataRole.UserRole)
         if not data:
             return
-        ch_idx = int(data[0])
-        pg_idx = int(data[1])
-        anchor = str(data[2]) if len(data) > 2 else ""
-        self.jump_to(ch_idx, pg_idx, anchor=anchor)
+        self.jump_to(int(data[0]), int(data[1]), anchor=str(data[2]) if len(data) > 2 else "")
 
     def _on_combo_loc_changed(self, idx: int) -> None:
         if idx < 0:
@@ -734,11 +998,23 @@ class DocumentPane(QWidget):
             self.current_page = idx
         self._render_current()
 
-    def _toggle_paginated(self, checked: bool) -> None:
-        self.paginated_mode = checked
-        self.btn_paginated.setText("📄 Paginado" if checked else "📜 Scroll")
-        self.settings.set("reader_paginated", checked)
+    def _on_read_layout_changed(self) -> None:
+        self.layout_mode = self.cmb_read_layout.currentData() or "paginated"
+        self.paginated_mode = self.layout_mode != "scroll"
+        self.settings.set("reader_layout_mode", self.layout_mode)
+        self.settings.set("reader_paginated", self.paginated_mode)
         self._pending_page_in_chapter = 0
+        self._render_current()
+
+    def _toggle_paginated(self, checked: bool) -> None:
+        self.layout_mode = "paginated" if checked else "scroll"
+        self.paginated_mode = checked
+        if hasattr(self, "cmb_read_layout"):
+            i = self.cmb_read_layout.findData(self.layout_mode)
+            if i >= 0:
+                self.cmb_read_layout.blockSignals(True)
+                self.cmb_read_layout.setCurrentIndex(i)
+                self.cmb_read_layout.blockSignals(False)
         self._render_current()
 
     def _adjust_font(self, delta: int) -> None:
@@ -771,6 +1047,22 @@ class DocumentPane(QWidget):
         self.rotation = (self.rotation + 90) % 360
         self._render_current()
 
+    def _toggle_loupe(self, checked: bool) -> None:
+        self.loupe_enabled = checked
+        self.lbl_page_left.set_loupe_enabled(checked)
+        self.lbl_page_right.set_loupe_enabled(checked)
+
+    def _toggle_auto_crop(self, checked: bool) -> None:
+        self.auto_crop = checked
+        self._render_current()
+
+    def _toggle_thumbs(self, checked: bool) -> None:
+        if self.thumb_strip is None:
+            return
+        if checked:
+            self._populate_thumbnails()
+        self.thumb_strip.setVisible(checked)
+
     def _toggle_invert(self, checked: bool) -> None:
         self.invert_colors = checked
         self._render_current()
@@ -797,31 +1089,9 @@ class DocumentPane(QWidget):
         data = item.data(Qt.ItemDataRole.UserRole)
         if not data:
             return
-        ch_idx, pg_idx = data
-        self.jump_to(ch_idx, pg_idx)
+        self.jump_to(int(data[0]), int(data[1]))
         if self.web_view is not None and self.ed_search.text().strip():
-            QTimer.singleShot(180, lambda: self.web_view.findText(self.ed_search.text().strip()))
-
-    def _capture_selected_quote(self) -> None:
-        loc_idx = self.current_chapter
-        loc_title = self.engine.get_chapter_title(loc_idx)
-        if self.web_view is not None:
-            self.web_view.page().runJavaScript(
-                "window.getSelection().toString();",
-                lambda sel: self._finish_quote(str(sel or ""), loc_idx, loc_title),
-            )
-        elif self.text_browser is not None:
-            self._finish_quote(self.text_browser.textCursor().selectedText(), loc_idx, loc_title)
-
-    def _finish_quote(self, text: str, loc_idx: int, loc_title: str) -> None:
-        clean = text.strip()
-        if not clean:
-            clean, ok = QInputDialog.getMultiLineText(
-                self, "Añadir cita", "No había texto seleccionado. Escribe o pega la cita:"
-            )
-            if not ok or not clean.strip():
-                return
-        self.quote_captured.emit(clean.strip(), loc_idx, loc_title)
+            QTimer.singleShot(200, lambda: self.web_view.findText(self.ed_search.text().strip()))
 
     def _extract_page_text_quote(self) -> None:
         txt = self.engine.get_page_text(self.current_page).strip()
@@ -835,14 +1105,14 @@ class DocumentPane(QWidget):
             txt[:1200],
         )
         if ok and edited.strip():
-            self.quote_captured.emit(edited.strip(), self.current_page, f"Página {self.current_page + 1}")
+            self.quote_captured.emit(edited.strip(), self.current_page, f"Página {self.current_page + 1}", "#D4AF37")
 
     def _emit_bookmark(self) -> None:
         if self.engine.mode == "reflowable":
             total = max(1, self.engine.get_chapter_count())
             pct = ((self.current_chapter + 1) / total) * 100.0
             title = self.engine.get_chapter_title(self.current_chapter)
-            self.bookmark_requested.emit(self.current_chapter, title, 0, pct, "")
+            self.bookmark_requested.emit(self.current_chapter, title, self._page_in_chapter, pct, "")
         else:
             total = max(1, self.engine.get_page_count())
             pct = ((self.current_page + 1) / total) * 100.0
@@ -860,10 +1130,10 @@ class DocumentPane(QWidget):
 
 
 # ----------------------------------------------------------------------
-# Full Reader Tab with Split-View (Notes Studio OR 2nd Document Side-by-Side)
+# Full Reader Tab v2.0 (Notes + AI Sin Spoilers + Audio/Ambiente/Pomodoro + Dual Doc)
 # ----------------------------------------------------------------------
 class ReaderTab(QWidget):
-    """Tab widget wrapping primary DocumentPane + toggleable Split Studio (Notes/Quotes OR 2nd Document)."""
+    """Multi-tab reader with toggleable Studio Panel (Notes/Quotes/AI/Audio) OR 2nd Document."""
 
     book_updated = Signal(int)
 
@@ -884,6 +1154,17 @@ class ReaderTab(QWidget):
         self._secondary_pane: DocumentPane | None = None
         self._split_mode = "notes" if open_split_notes else settings.get("default_split_mode", "none")
 
+        self._ambient = AmbientSoundMixer(self)
+        self._tts = AudiobookTtsController(self)
+        self._ai_worker: _AiTaskWorker | None = None
+
+        # Pomodoro timer state
+        self._pomo_total_sec = int(settings.get("pomodoro_minutes", 25)) * 60
+        self._pomo_rem_sec = self._pomo_total_sec
+        self._pomo_timer = QTimer(self)
+        self._pomo_timer.setInterval(1000)
+        self._pomo_timer.timeout.connect(self._tick_pomodoro)
+
         self._build_ui()
         self._setup_shortcuts()
         self._start_reading_timer()
@@ -898,7 +1179,7 @@ class ReaderTab(QWidget):
         strip.setObjectName("TopBar")
         slay = QHBoxLayout(strip)
         slay.setContentsMargins(12, 5, 12, 5)
-        slay.setSpacing(8)
+        slay.setSpacing(6)
 
         lbl_title = QLabel(f"📖  {self.book['title']}")
         f = lbl_title.font()
@@ -916,29 +1197,39 @@ class ReaderTab(QWidget):
         self.btn_split_none.setCheckable(True)
         self.btn_split_none.clicked.connect(lambda: self.set_split_mode("none"))
 
-        self.btn_split_notes = QPushButton("◫ Dividir: Notas y Citas")
+        self.btn_split_notes = QPushButton("◫ Notas y Citas")
         self.btn_split_notes.setObjectName("GhostButton")
         self.btn_split_notes.setCheckable(True)
         self.btn_split_notes.clicked.connect(lambda: self.set_split_mode("notes"))
 
-        self.btn_split_dual = QPushButton("◫ Dividir: 2º Documento")
+        self.btn_split_ai = QPushButton("✨ IA Sin Spoilers")
+        self.btn_split_ai.setObjectName("GhostButton")
+        self.btn_split_ai.setCheckable(True)
+        self.btn_split_ai.clicked.connect(lambda: self.set_split_mode("ai"))
+
+        self.btn_split_audio = QPushButton("🎧 Audio & Ambiente")
+        self.btn_split_audio.setObjectName("GhostButton")
+        self.btn_split_audio.setCheckable(True)
+        self.btn_split_audio.clicked.connect(lambda: self.set_split_mode("audio"))
+
+        self.btn_split_dual = QPushButton("◫ 2º Documento")
         self.btn_split_dual.setObjectName("GhostButton")
         self.btn_split_dual.setCheckable(True)
         self.btn_split_dual.clicked.connect(lambda: self.set_split_mode("dual_doc"))
 
-        slay.addWidget(self.btn_split_none)
-        slay.addWidget(self.btn_split_notes)
-        slay.addWidget(self.btn_split_dual)
+        for b in (self.btn_split_none, self.btn_split_notes, self.btn_split_ai, self.btn_split_audio, self.btn_split_dual):
+            slay.addWidget(b)
         root.addWidget(strip)
 
         # ---- Main Horizontal Splitter ----
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
         root.addWidget(self.splitter, 1)
 
-        # Left: Primary DocumentPane
         self.primary_pane = DocumentPane(
             Path(self.book["file_path"]),
             self.settings,
+            db=self.db,
+            book_id=self.book_id,
             initial_chapter=int(self.book.get("current_chapter", 0)),
             initial_page=int(self.book.get("current_page", 0)),
             is_secondary=False,
@@ -946,13 +1237,12 @@ class ReaderTab(QWidget):
         self.primary_pane.progress_changed.connect(self._on_progress_changed)
         self.primary_pane.quote_captured.connect(self._on_quote_captured)
         self.primary_pane.bookmark_requested.connect(self._on_bookmark_requested)
+        self.primary_pane.quote_card_requested.connect(self._export_quote_card_png)
         self.splitter.addWidget(self.primary_pane)
 
-        # Right: Studio Panel (Notes/Quotes/Bookmarks)
         self.studio_panel = self._build_studio_panel()
         self.splitter.addWidget(self.studio_panel)
 
-        # Right Alternate: Secondary Document container
         self.dual_container = QFrame()
         self.dual_container.setObjectName("StudioPanel")
         self.dual_lay = QVBoxLayout(self.dual_container)
@@ -967,13 +1257,13 @@ class ReaderTab(QWidget):
     def _build_studio_panel(self) -> QFrame:
         panel = QFrame()
         panel.setObjectName("StudioPanel")
-        panel.setMinimumWidth(300)
+        panel.setMinimumWidth(330)
         lay = QVBoxLayout(panel)
         lay.setContentsMargins(10, 10, 10, 10)
         lay.setSpacing(8)
 
         head = QHBoxLayout()
-        lbl = QLabel("CUADERNO DE ESTUDIO")
+        lbl = QLabel("ESTUDIO ÁGORA v2")
         lbl.setObjectName("SectionHeading")
         head.addWidget(lbl)
         head.addStretch()
@@ -982,13 +1272,12 @@ class ReaderTab(QWidget):
         head.addWidget(btn_exp)
         lay.addLayout(head)
 
-        tabs = QTabWidget()
+        self.studio_tabs = QTabWidget()
 
-        # Tab A: Subrayados y Citas
+        # Tab 0: Citas y Subrayados (+ Tarjeta PNG!)
         hl_tab = QWidget()
         hl_lay = QVBoxLayout(hl_tab)
         color_row = QHBoxLayout()
-        color_row.addWidget(QLabel("Color:"))
         self.cmb_hl_color = QComboBox()
         for name, hex_c in HIGHLIGHT_COLORS:
             self.cmb_hl_color.addItem(f"● {name}", hex_c)
@@ -1004,12 +1293,18 @@ class ReaderTab(QWidget):
         self.hl_list.itemDoubleClicked.connect(self._jump_to_highlight)
         hl_lay.addWidget(self.hl_list, 1)
 
-        btn_del_hl = QPushButton("Eliminar cita seleccionada")
+        hl_actions = QHBoxLayout()
+        btn_card = QPushButton("🖼️ Tarjeta PNG")
+        btn_card.setObjectName("PrimaryButton")
+        btn_card.clicked.connect(self._export_selected_quote_card)
+        btn_del_hl = QPushButton("🗑 Eliminar")
         btn_del_hl.clicked.connect(self._delete_selected_highlight)
-        hl_lay.addWidget(btn_del_hl)
-        tabs.addTab(hl_tab, "❝ Citas")
+        hl_actions.addWidget(btn_card)
+        hl_actions.addWidget(btn_del_hl)
+        hl_lay.addLayout(hl_actions)
+        self.studio_tabs.addTab(hl_tab, "❝ Citas")
 
-        # Tab B: Marcadores
+        # Tab 1: Marcadores
         bm_tab = QWidget()
         bm_lay = QVBoxLayout(bm_tab)
         self.bm_list = QListWidget()
@@ -1018,16 +1313,13 @@ class ReaderTab(QWidget):
         btn_del_bm = QPushButton("Eliminar marcador")
         btn_del_bm.clicked.connect(self._delete_selected_bookmark)
         bm_lay.addWidget(btn_del_bm)
-        tabs.addTab(bm_tab, "🔖 Marcadores")
+        self.studio_tabs.addTab(bm_tab, "🔖")
 
-        # Tab C: Notas Markdown libres
+        # Tab 2: Notas Markdown
         notes_tab = QWidget()
         notes_lay = QVBoxLayout(notes_tab)
         self.ed_notes = QPlainTextEdit()
-        self.ed_notes.setPlaceholderText(
-            "Escribe aquí tus apuntes, resúmenes, ideas o glosario de este libro…\n"
-            "(Se guarda automáticamente y se exporta en Markdown)."
-        )
+        self.ed_notes.setPlaceholderText("Apuntes, ideas y glosario de este libro (guardado automático)…")
         self.ed_notes.setPlainText(self.book.get("studio_notes", ""))
         self._notes_timer = QTimer(self)
         self._notes_timer.setSingleShot(True)
@@ -1035,9 +1327,134 @@ class ReaderTab(QWidget):
         self._notes_timer.timeout.connect(self._save_studio_notes)
         self.ed_notes.textChanged.connect(self._notes_timer.start)
         notes_lay.addWidget(self.ed_notes, 1)
-        tabs.addTab(notes_tab, "📝 Notas")
+        self.studio_tabs.addTab(notes_tab, "📝 Notas")
 
-        lay.addWidget(tabs, 1)
+        # Tab 3: IA Sin Spoilers («Hasta aquí», «X-Ray», Podcast Sofía & Mateo)
+        ai_tab = QWidget()
+        ai_lay = QVBoxLayout(ai_tab)
+        ai_lay.setSpacing(8)
+        ai_info = QLabel("Analiza EXCLUSIVAMENTE hasta tu capítulo actual (cero spoilers). Funciona 100% offline o con Gemini 2.5 Flash.")
+        ai_info.setObjectName("SecondaryText")
+        ai_info.setWordWrap(True)
+        ai_lay.addWidget(ai_info)
+
+        ai_btns = QHBoxLayout()
+        btn_hasta = QPushButton("📖 Hasta aquí")
+        btn_hasta.setObjectName("PrimaryButton")
+        btn_hasta.clicked.connect(lambda: self._run_ai_mode("hasta_aqui"))
+        btn_xray = QPushButton("🔎 X-Ray")
+        btn_xray.clicked.connect(lambda: self._run_ai_mode("xray"))
+        btn_pod = QPushButton("🎙️ Podcast")
+        btn_pod.clicked.connect(lambda: self._run_ai_mode("podcast"))
+        ai_btns.addWidget(btn_hasta)
+        ai_btns.addWidget(btn_xray)
+        ai_btns.addWidget(btn_pod)
+        ai_lay.addLayout(ai_btns)
+
+        self.ed_ai_out = QPlainTextEdit()
+        self.ed_ai_out.setReadOnly(True)
+        self.ed_ai_out.setPlaceholderText("Pulsa «Hasta aquí», «X-Ray» o «Podcast» para generar tu análisis sin spoilers…")
+        ai_lay.addWidget(self.ed_ai_out, 1)
+
+        btn_speak_ai = QPushButton("🔊 Escuchar resultado en voz alta")
+        btn_speak_ai.clicked.connect(self._speak_ai_output)
+        ai_lay.addWidget(btn_speak_ai)
+        self.studio_tabs.addTab(ai_tab, "✨ IA")
+
+        # Tab 4: Audio TTS + Mezclador Ambiente Offline + Pomodoro
+        aud_tab = QWidget()
+        aud_lay = QVBoxLayout(aud_tab)
+        aud_lay.setSpacing(10)
+
+        lbl_tts = QLabel("AUDIOLIBRO TTS (NEURAL / OFFLINE)")
+        lbl_tts.setObjectName("SectionHeading")
+        aud_lay.addWidget(lbl_tts)
+
+        self.cmb_tts_voice = QComboBox()
+        for label, vid in TTS_VOICES:
+            self.cmb_tts_voice.addItem(label, vid)
+        vidx = self.cmb_tts_voice.findData(self.settings.get("tts_voice", "es-ES-AlvaroNeural"))
+        if vidx >= 0:
+            self.cmb_tts_voice.setCurrentIndex(vidx)
+        aud_lay.addWidget(self.cmb_tts_voice)
+
+        rate_row = QHBoxLayout()
+        rate_row.addWidget(QLabel("Velocidad:"))
+        self.sl_tts_rate = QSlider(Qt.Orientation.Horizontal)
+        self.sl_tts_rate.setRange(75, 200)
+        self.sl_tts_rate.setValue(int(float(self.settings.get("tts_rate", 1.0)) * 100))
+        self.lbl_tts_rate = QLabel(f"{self.sl_tts_rate.value() / 100:.2f}x")
+        self.sl_tts_rate.valueChanged.connect(lambda v: self.lbl_tts_rate.setText(f"{v / 100:.2f}x"))
+        rate_row.addWidget(self.sl_tts_rate, 1)
+        rate_row.addWidget(self.lbl_tts_rate)
+        aud_lay.addLayout(rate_row)
+
+        tts_btns = QHBoxLayout()
+        btn_play_tts = QPushButton("▶ Leer capítulo")
+        btn_play_tts.setObjectName("PrimaryButton")
+        btn_play_tts.clicked.connect(self._speak_current_chapter)
+        btn_pause_tts = QPushButton("⏸")
+        btn_pause_tts.setFixedWidth(38)
+        btn_pause_tts.clicked.connect(self._tts.toggle_pause)
+        btn_stop_tts = QPushButton("⏹")
+        btn_stop_tts.setFixedWidth(38)
+        btn_stop_tts.clicked.connect(self._tts.stop)
+        tts_btns.addWidget(btn_play_tts, 1)
+        tts_btns.addWidget(btn_pause_tts)
+        tts_btns.addWidget(btn_stop_tts)
+        aud_lay.addLayout(tts_btns)
+
+        self.lbl_tts_status = QLabel("Listo")
+        self.lbl_tts_status.setObjectName("SecondaryText")
+        self._tts.status_changed.connect(self.lbl_tts_status.setText)
+        aud_lay.addWidget(self.lbl_tts_status)
+
+        # Offline Ambient Sound Mixer
+        lbl_amb = QLabel("SONIDOS AMBIENTE (100% OFFLINE)")
+        lbl_amb.setObjectName("SectionHeading")
+        aud_lay.addWidget(lbl_amb)
+
+        self._amb_sliders: dict[str, QSlider] = {}
+        for key, label in AMBIENT_CHANNELS:
+            row = QHBoxLayout()
+            l_ch = QLabel(label)
+            l_ch.setFixedWidth(105)
+            sl = QSlider(Qt.Orientation.Horizontal)
+            sl.setRange(0, 100)
+            sl.setValue(0)
+            sl.valueChanged.connect(lambda val, k=key: self._ambient.set_channel_volume(k, val))
+            self._amb_sliders[key] = sl
+            row.addWidget(l_ch)
+            row.addWidget(sl, 1)
+            aud_lay.addLayout(row)
+
+        btn_mute_amb = QPushButton("🔇 Silenciar ambiente")
+        btn_mute_amb.clicked.connect(self._mute_all_ambient)
+        aud_lay.addWidget(btn_mute_amb)
+
+        # Pomodoro Timer
+        lbl_pomo = QLabel("RELOJ POMODORO DE LECTURA")
+        lbl_pomo.setObjectName("SectionHeading")
+        aud_lay.addWidget(lbl_pomo)
+
+        pomo_row = QHBoxLayout()
+        self.lbl_pomo = QLabel(self._format_pomo())
+        self.lbl_pomo.setObjectName("BrandTitle")
+        btn_pomo_start = QPushButton("▶ / ⏸")
+        btn_pomo_start.clicked.connect(self._toggle_pomodoro)
+        btn_pomo_rst = QPushButton("↺")
+        btn_pomo_rst.setFixedWidth(36)
+        btn_pomo_rst.clicked.connect(self._reset_pomodoro)
+        pomo_row.addWidget(self.lbl_pomo)
+        pomo_row.addStretch()
+        pomo_row.addWidget(btn_pomo_start)
+        pomo_row.addWidget(btn_pomo_rst)
+        aud_lay.addLayout(pomo_row)
+        aud_lay.addStretch()
+
+        self.studio_tabs.addTab(aud_tab, "🎧 Audio")
+
+        lay.addWidget(self.studio_tabs, 1)
         return panel
 
     def _build_dual_picker_bar(self) -> None:
@@ -1075,17 +1492,27 @@ class ReaderTab(QWidget):
         self._split_mode = mode
         self.btn_split_none.setChecked(mode == "none")
         self.btn_split_notes.setChecked(mode == "notes")
+        self.btn_split_ai.setChecked(mode == "ai")
+        self.btn_split_audio.setChecked(mode == "audio")
         self.btn_split_dual.setChecked(mode == "dual_doc")
 
-        self.studio_panel.setVisible(mode == "notes")
+        show_studio = mode in ("notes", "ai", "audio")
+        self.studio_panel.setVisible(show_studio)
         self.dual_container.setVisible(mode == "dual_doc")
 
         if mode == "notes":
+            self.studio_tabs.setCurrentIndex(0)
+            self.splitter.setSizes([860, 370, 0])
+        elif mode == "ai":
+            self.studio_tabs.setCurrentIndex(3)
+            self.splitter.setSizes([840, 390, 0])
+        elif mode == "audio":
+            self.studio_tabs.setCurrentIndex(4)
             self.splitter.setSizes([860, 360, 0])
         elif mode == "dual_doc":
             self.splitter.setSizes([620, 0, 620])
         else:
-            self.splitter.setSizes([1200, 0, 0])
+            self.splitter.setSizes([1220, 0, 0])
 
     def _load_selected_second_book(self) -> None:
         fp = self.cmb_second_book.currentData()
@@ -1116,7 +1543,78 @@ class ReaderTab(QWidget):
             QMessageBox.warning(self, "Error al abrir documento", str(exc))
 
     # ------------------------------------------------------------------
-    # Persistence, Quotes, Bookmarks & Reading Timer
+    # AI Studio, Audio TTS, Ambient & Pomodoro
+    # ------------------------------------------------------------------
+    def _run_ai_mode(self, kind: str) -> None:
+        api_key = self.settings.get("gemini_api_key", "")
+        idx = (
+            self.primary_pane.current_chapter
+            if self.primary_pane.engine.mode == "reflowable"
+            else self.primary_pane.current_page
+        )
+        self.ed_ai_out.setPlainText("Analizando lectura hasta tu punto actual (sin spoilers)…")
+        eng = self.primary_pane.engine
+
+        if kind == "hasta_aqui":
+            fn = lambda: generate_hasta_aqui_summary(eng, idx, gemini_api_key=api_key)
+        elif kind == "xray":
+            fn = lambda: generate_xray_characters(eng, idx, gemini_api_key=api_key)
+        else:
+            fn = lambda: generate_podcast_script(eng, idx, gemini_api_key=api_key)
+
+        self._ai_worker = _AiTaskWorker(fn)
+        self._ai_worker.done.connect(self.ed_ai_out.setPlainText)
+        self._ai_worker.failed.connect(lambda err: self.ed_ai_out.setPlainText(f"Error: {err}"))
+        self._ai_worker.start()
+
+    def _speak_current_chapter(self) -> None:
+        txt = self.primary_pane.get_current_plain_text()
+        voice = self.cmb_tts_voice.currentData() or "es-ES-AlvaroNeural"
+        rate = self.sl_tts_rate.value() / 100.0
+        self.settings.set("tts_voice", voice)
+        self.settings.set("tts_rate", rate)
+        self._tts.speak(txt, voice=voice, rate=rate)
+
+    def _speak_ai_output(self) -> None:
+        txt = self.ed_ai_out.toPlainText().strip()
+        if not txt:
+            return
+        voice = self.cmb_tts_voice.currentData() or "es-ES-ElviraNeural"
+        rate = self.sl_tts_rate.value() / 100.0
+        self._tts.speak(txt, voice=voice, rate=rate)
+
+    def _mute_all_ambient(self) -> None:
+        for sl in self._amb_sliders.values():
+            sl.setValue(0)
+        self._ambient.stop_all()
+
+    def _format_pomo(self) -> str:
+        m, s = divmod(max(0, self._pomo_rem_sec), 60)
+        return f"{m:02d}:{s:02d}"
+
+    def _toggle_pomodoro(self) -> None:
+        if self._pomo_timer.isActive():
+            self._pomo_timer.stop()
+        else:
+            self._pomo_timer.start()
+
+    def _reset_pomodoro(self) -> None:
+        self._pomo_timer.stop()
+        self._pomo_rem_sec = self._pomo_total_sec
+        self.lbl_pomo.setText(self._format_pomo())
+
+    def _tick_pomodoro(self) -> None:
+        self._pomo_rem_sec -= 1
+        self.lbl_pomo.setText(self._format_pomo())
+        if self._pomo_rem_sec <= 0:
+            self._pomo_timer.stop()
+            QMessageBox.information(
+                self, "🍅 Pomodoro completado", "¡Excelente sesión de lectura! Tómate 5 minutos para descansar la vista."
+            )
+            self._reset_pomodoro()
+
+    # ------------------------------------------------------------------
+    # Quotes, Quote Card PNG, Bookmarks & Persistence
     # ------------------------------------------------------------------
     def _on_progress_changed(self, ch_idx: int, pg_idx: int, total: int, pct: float) -> None:
         self.db.update_reading_progress(
@@ -1129,30 +1627,57 @@ class ReaderTab(QWidget):
         )
         self.book_updated.emit(self.book_id)
 
-    def _on_quote_captured(self, text: str, loc_idx: int, loc_title: str) -> None:
-        note, _ = QInputDialog.getText(self, "Nota opcional para la cita", "Comentario personal (opcional):")
-        color_hex = self.cmb_hl_color.currentData() or "#D4AF37"
+    def _on_quote_captured(self, text: str, loc_idx: int, loc_title: str, color_hex: str) -> None:
         self.db.add_highlight(
             self.book_id,
             selected_text=text,
             chapter_index=loc_idx,
             chapter_title=loc_title,
-            note=note or "",
-            color_hex=color_hex,
+            note="",
+            color_hex=color_hex or "#D4AF37",
         )
-        self.set_split_mode("notes")
         self._refresh_studio_lists()
 
     def _add_manual_quote(self) -> None:
         txt, ok = QInputDialog.getMultiLineText(self, "Nueva cita", "Texto de la cita:")
         if ok and txt.strip():
-            loc_idx = self.primary_pane.current_chapter if self.primary_pane.engine.mode == "reflowable" else self.primary_pane.current_page
+            note, _ = QInputDialog.getText(self, "Nota opcional", "Comentario personal (opcional):")
+            loc_idx = (
+                self.primary_pane.current_chapter
+                if self.primary_pane.engine.mode == "reflowable"
+                else self.primary_pane.current_page
+            )
             loc_title = (
                 self.primary_pane.engine.get_chapter_title(loc_idx)
                 if self.primary_pane.engine.mode == "reflowable"
                 else f"Página {loc_idx + 1}"
             )
-            self._on_quote_captured(txt.strip(), loc_idx, loc_title)
+            color_hex = self.cmb_hl_color.currentData() or "#D4AF37"
+            self.db.add_highlight(
+                self.book_id,
+                selected_text=txt.strip(),
+                chapter_index=loc_idx,
+                chapter_title=loc_title,
+                note=(note or "").strip(),
+                color_hex=color_hex,
+            )
+            self._refresh_studio_lists()
+
+    def _export_selected_quote_card(self) -> None:
+        it = self.hl_list.currentItem()
+        if not it:
+            QMessageBox.information(self, "Tarjeta de cita", "Selecciona primero una cita de la lista.")
+            return
+        data = it.data(Qt.ItemDataRole.UserRole)
+        quote_text = data[2] if len(data) > 2 else it.text()
+        self._export_quote_card_png(quote_text)
+
+    def _export_quote_card_png(self, quote_text: str) -> None:
+        default = str(Path.home() / "Pictures" / f"Cita_{self.book['title'][:24]}.png")
+        target, _ = QFileDialog.getSaveFileName(self, "Guardar Tarjeta de Cita HD (PNG)", default, "Imagen PNG (*.png)")
+        if target:
+            generate_quote_card_png(quote_text, self.book["title"], self.book["author"], Path(target))
+            QMessageBox.information(self, "Tarjeta PNG creada", f"Tarjeta editorial guardada en:\n{target}")
 
     def _on_bookmark_requested(self, ch_idx: int, title: str, pg_idx: int, pct: float, excerpt: str) -> None:
         note, ok = QInputDialog.getText(self, "Nuevo marcador", f"Etiqueta para {title} (opcional):")
@@ -1178,7 +1703,7 @@ class ReaderTab(QWidget):
             if hl["note"]:
                 txt += f"\n📝 {hl['note']}"
             item = QListWidgetItem(txt)
-            item.setData(Qt.ItemDataRole.UserRole, (int(hl["id"]), int(hl["chapter_index"])))
+            item.setData(Qt.ItemDataRole.UserRole, (int(hl["id"]), int(hl["chapter_index"]), hl["selected_text"]))
             item.setForeground(QColor(hl["color_hex"]))
             self.hl_list.addItem(item)
 
@@ -1192,8 +1717,8 @@ class ReaderTab(QWidget):
             self.bm_list.addItem(item)
 
     def _jump_to_highlight(self, item: QListWidgetItem) -> None:
-        _, loc_idx = item.data(Qt.ItemDataRole.UserRole)
-        self.primary_pane.jump_to(loc_idx, loc_idx)
+        data = item.data(Qt.ItemDataRole.UserRole)
+        self.primary_pane.jump_to(int(data[1]), int(data[1]))
 
     def _jump_to_bookmark(self, item: QListWidgetItem) -> None:
         _, ch_idx, pg_idx = item.data(Qt.ItemDataRole.UserRole)
@@ -1203,7 +1728,7 @@ class ReaderTab(QWidget):
         it = self.hl_list.currentItem()
         if not it:
             return
-        hl_id, _ = it.data(Qt.ItemDataRole.UserRole)
+        hl_id = int(it.data(Qt.ItemDataRole.UserRole)[0])
         self.db.delete_highlight(hl_id)
         self._refresh_studio_lists()
 
@@ -1227,14 +1752,12 @@ class ReaderTab(QWidget):
             QMessageBox.information(self, "Exportado", f"Notas guardadas en:\n{target}")
 
     def _safe_nav_next(self) -> None:
-        from PySide6.QtWidgets import QApplication
         fw = QApplication.focusWidget()
         if isinstance(fw, (QLineEdit, QPlainTextEdit)):
             return
         self.primary_pane.go_next()
 
     def _safe_nav_prev(self) -> None:
-        from PySide6.QtWidgets import QApplication
         fw = QApplication.focusWidget()
         if isinstance(fw, (QLineEdit, QPlainTextEdit)):
             return
@@ -1264,6 +1787,9 @@ class ReaderTab(QWidget):
 
     def cleanup(self) -> None:
         self._read_timer.stop()
+        self._pomo_timer.stop()
+        self._ambient.stop_all()
+        self._tts.cleanup()
         self._save_studio_notes()
         self.primary_pane.close_engine()
         if self._secondary_pane is not None:
