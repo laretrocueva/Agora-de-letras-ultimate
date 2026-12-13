@@ -1,0 +1,17 @@
+# Python / venv
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Build & Release artifacts (upload Setup.exe via GitHub Releases, not Git commits!)
+build/
+dist/
+releases/
+*.spec
+
+# Local app data / logs
+data/
+*.db
+*.log
+.pytest_cache/
