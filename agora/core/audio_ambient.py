@@ -12,7 +12,13 @@ from pathlib import Path
 
 import numpy as np
 from PySide6.QtCore import QObject, QThread, QUrl, Signal
-from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+try:
+    from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+    HAS_MULTIMEDIA = True
+except Exception:
+    QAudioOutput = None
+    QMediaPlayer = None
+    HAS_MULTIMEDIA = False
 
 from .settings import get_app_data_dir
 
@@ -126,6 +132,8 @@ class AmbientSoundMixer(QObject):
         self._players: dict[str, tuple[QMediaPlayer, QAudioOutput]] = {}
 
     def set_channel_volume(self, channel_key: str, percent: int) -> None:
+        if not HAS_MULTIMEDIA:
+            return
         vol = max(0, min(100, int(percent)))
         if vol == 0:
             if channel_key in self._players:
@@ -263,11 +271,12 @@ class AudiobookTtsController(QObject):
 
     def __init__(self, parent: QObject | None = None):
         super().__init__(parent)
-        self._player = QMediaPlayer(self)
-        self._audio = QAudioOutput(self)
-        self._audio.setVolume(0.95)
-        self._player.setAudioOutput(self._audio)
-        self._player.playbackStateChanged.connect(self._on_state_changed)
+        self._player = QMediaPlayer(self) if HAS_MULTIMEDIA else None
+        self._audio = QAudioOutput(self) if HAS_MULTIMEDIA else None
+        if self._player is not None and self._audio is not None:
+            self._audio.setVolume(0.95)
+            self._player.setAudioOutput(self._audio)
+            self._player.playbackStateChanged.connect(self._on_state_changed)
         self._worker: _TtsSynthWorker | None = None
         self._tmp_dir = tempfile.TemporaryDirectory(prefix="agora_tts_")
         self._seq = 0
@@ -283,11 +292,16 @@ class AudiobookTtsController(QObject):
         self._worker.start()
 
     def _play_file(self, path_str: str) -> None:
+        if self._player is None:
+            self.status_changed.emit("Audio QtMultimedia no disponible en este sistema")
+            return
         self._player.setSource(QUrl.fromLocalFile(path_str))
         self._player.play()
         self.status_changed.emit("Reproduciendo audiolibro ▶")
 
     def toggle_pause(self) -> None:
+        if self._player is None:
+            return
         state = self._player.playbackState()
         if state == QMediaPlayer.PlaybackState.PlayingState:
             self._player.pause()
@@ -297,10 +311,11 @@ class AudiobookTtsController(QObject):
             self.status_changed.emit("Reproduciendo audiolibro ▶")
 
     def stop(self) -> None:
-        try:
-            self._player.stop()
-        except Exception:
-            pass
+        if self._player is not None:
+            try:
+                self._player.stop()
+            except Exception:
+                pass
         self.status_changed.emit("Detenido")
 
     def _on_state_changed(self, state) -> None:

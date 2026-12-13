@@ -156,6 +156,7 @@ def build_linux_packages() -> tuple[Path, Path]:
             f"Section: utils\n"
             f"Priority: optional\n"
             f"Architecture: amd64\n"
+            f"Depends: libegl1, libgl1, libva2, libva-drm2, libpulse0, libxcb-cursor0, libxkbcommon0, libnss3\n"
             f"Maintainer: Design by Plodi <todosconlaesa@gmail.com>\n"
             f"Description: Ágora de Letras Ultimate - Biblioteca Universal de Libros, Cómics y Documentos\n"
             f" Lector profesional multiformato estilo Calibre (EPUB, MOBI, AZW3, FB2,\n"
