@@ -87,6 +87,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "reader_paragraph_spacing": 12,
     "reader_first_line_indent": False,
     "reader_bionic_mode": False,
+    "reader_paginated": True,             # True = page-by-page columns, False = continuous scroll
     "reader_warm_filter": 0,              # 0..40 warm amber tint intensity
     "reader_smooth_scroll": True,
     "reader_show_status_bar": True,

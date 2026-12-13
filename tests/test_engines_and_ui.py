@@ -10,6 +10,8 @@ from io import BytesIO
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+os.environ.setdefault("QTWEBENGINE_DISABLE_SANDBOX", "1")
+os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-gpu --no-sandbox")
 
 from PIL import Image
 
@@ -35,7 +37,7 @@ def _make_sample_png(color=(20, 40, 60)) -> bytes:
 def _create_sample_files(root: Path) -> dict[str, Path]:
     files: dict[str, Path] = {}
 
-    # 1. EPUB
+    # 1. EPUB (multi-chapter with real TOC + #anchor fragment)
     from ebooklib import epub
 
     book = epub.EpubBook()
@@ -43,12 +45,27 @@ def _create_sample_files(root: Path) -> dict[str, Path]:
     book.set_title("El Jardín del Ágora")
     book.set_language("es")
     book.add_author("Plodi")
-    c1 = epub.EpubHtml(title="Capítulo I", file_name="chap_01.xhtml", lang="es")
-    c1.content = "<h1>Capítulo I</h1><p>En la biblioteca clásica brillaba el oro antiguo sobre el azul marino.</p>"
+    c0 = epub.EpubHtml(title="Dedicatoria", file_name="dedicatoria.xhtml", lang="es")
+    c0.content = "<h1>Dedicatoria</h1><p>A todos los lectores.</p>"
+    c1 = epub.EpubHtml(title="Prólogo y Cap 1", file_name="chap_01.xhtml", lang="es")
+    c1.content = (
+        "<h1 id='prologo'>Prólogo</h1><p>En la biblioteca clásica brillaba el oro antiguo sobre el azul marino.</p>"
+        "<h1 id='cap1'>Capítulo 1</h1><p>Comienza la aventura principal en el Ágora.</p>"
+    )
+    c2 = epub.EpubHtml(title="Capítulo 2", file_name="chap_02.xhtml", lang="es")
+    c2.content = "<h1>Capítulo 2</h1><p>Segundo capítulo completo del libro de prueba.</p>"
+    book.add_item(c0)
     book.add_item(c1)
+    book.add_item(c2)
+    book.toc = (
+        epub.Link("dedicatoria.xhtml", "Dedicatoria", "ded"),
+        epub.Link("chap_01.xhtml#prologo", "Prólogo", "pro"),
+        epub.Link("chap_01.xhtml#cap1", "Capítulo 1", "c1"),
+        epub.Link("chap_02.xhtml", "Capítulo 2", "c2"),
+    )
     book.add_item(epub.EpubNcx())
     book.add_item(epub.EpubNav())
-    book.spine = ["nav", c1]
+    book.spine = [c0, c1, c2]
     p_epub = root / "jardin_agora.epub"
     epub.write_epub(str(p_epub), book)
     files["epub"] = p_epub
@@ -160,6 +177,17 @@ def run_all_tests() -> None:
             eng.close()
             print(f"[OK] Engine verified: {kind.upper()} -> '{meta.title}' (mode={eng.mode})")
 
+        # Test EPUB real TOC + #anchor resolution + pagination transitions
+        ep_eng = create_engine(files["epub"])
+        toc = ep_eng.get_toc()
+        assert len(toc) == 4, f"Expected 4 TOC entries, got {toc}"
+        assert toc[0].title == "Dedicatoria" and toc[0].index == 0
+        assert toc[1].title == "Prólogo" and toc[1].index == 1 and toc[1].anchor == "prologo"
+        assert toc[2].title == "Capítulo 1" and toc[2].index == 1 and toc[2].anchor == "cap1"
+        assert toc[3].title == "Capítulo 2" and toc[3].index == 2
+        ep_eng.close()
+        print("[OK] EPUB real TOC & #anchor mapping verified")
+
         # Test PDF search & text extraction
         pdf_eng = create_engine(files["pdf"])
         hits = pdf_eng.search("nativa")
@@ -204,9 +232,22 @@ def run_all_tests() -> None:
 
             app = QApplication.instance() or QApplication(sys.argv)
             win = MainWindow(db, settings)
-            win.open_book_in_tab(b0_id, open_split_notes=True)
+            epub_book = db.get_book_by_path(str(files["epub"]))
+            assert epub_book is not None
+            win.open_book_in_tab(int(epub_book["id"]), open_split_notes=True)
             assert len(win._open_tabs) == 1
-            tab = win._open_tabs[b0_id]
+            tab = win._open_tabs[int(epub_book["id"])]
+            # Verify TOC jump, chapter boundary NEXT/PREV, and paginated <-> scroll toggle
+            tab.primary_pane.jump_to(2, 0)
+            assert tab.primary_pane.current_chapter == 2
+            tab.primary_pane._on_web_title_changed("AGORA_PREV:123")
+            assert tab.primary_pane.current_chapter == 1
+            tab.primary_pane._on_web_title_changed("AGORA_NEXT:124")
+            assert tab.primary_pane.current_chapter == 2
+            tab.primary_pane._toggle_paginated(False)
+            assert tab.primary_pane.paginated_mode is False
+            tab.primary_pane._toggle_paginated(True)
+            assert tab.primary_pane.paginated_mode is True
             tab.set_split_mode("dual_doc")
             tab.open_secondary_document(files["cbz"])
             assert tab._secondary_pane is not None

@@ -9,6 +9,7 @@ import posixpath
 import re
 import shutil
 import tempfile
+import urllib.parse
 import zipfile
 from pathlib import Path
 from xml.etree import ElementTree as ET
@@ -45,20 +46,31 @@ def apply_bionic_reading_html(body_html: str) -> str:
 
 
 class EpubEngine(BaseEngine):
-    """Full EPUB 2 & 3 reflowable engine with inline base64 images and clean chapter styling."""
+    """Full EPUB 2 & 3 reflowable engine with real TOC/anchor resolution and fast local asset extraction."""
 
     mode = "reflowable"
 
     def __init__(self, file_path: Path):
         super().__init__(file_path)
         self._chapters: list[tuple[str, str]] = []  # (title, body_html)
+        self._toc_entries: list[ChapterInfo] = []
         self._resources: dict[str, tuple[str, bytes]] = {}  # normalized_href -> (mime, bytes)
+        self._asset_dir: tempfile.TemporaryDirectory[str] | None = None
+        self._asset_urls: dict[str, str] = {}  # normalized_href -> local file URI
+
+    @staticmethod
+    def _norm_href(href: str) -> str:
+        clean = urllib.parse.unquote(href or "").replace("\\", "/")
+        clean = clean.split("#", 1)[0].split("?", 1)[0].strip()
+        return posixpath.normpath(clean).lstrip("/").lower() if clean else ""
 
     def open(self) -> None:
         import ebooklib
         from ebooklib import epub
 
         book = epub.read_epub(str(self.file_path), options={"ignore_ncx": False})
+        self._asset_dir = tempfile.TemporaryDirectory(prefix="agora_epub_assets_")
+        asset_root = Path(self._asset_dir.name)
 
         # Extract metadata
         def first_meta(ns: str, key: str) -> str:
@@ -75,43 +87,64 @@ class EpubEngine(BaseEngine):
         desc = BeautifulSoup(raw_desc, "html.parser").get_text("\n", strip=True) if raw_desc else ""
         tags = [str(v[0]).strip() for v in book.get_metadata("DC", "subject") if v and v[0]]
 
-        # Index all images & binary assets by normalized path & basename
+        # Extract images to local temp folder (avoids multi-MB base64 HTML bloat!)
         cover_bytes = b""
         cover_id = ""
         for meta_item in book.get_metadata("OPF", "cover"):
             if len(meta_item) > 1 and isinstance(meta_item[1], dict):
                 cover_id = meta_item[1].get("content", "")
 
+        img_counter = 0
         for item in book.get_items():
-            name = item.get_name().replace("\\", "/")
+            name = urllib.parse.unquote(item.get_name()).replace("\\", "/")
+            norm_name = self._norm_href(name)
+            base_name = norm_name.rsplit("/", 1)[-1]
             media_type = getattr(item, "media_type", "") or mimetypes.guess_type(name)[0] or ""
             content = item.get_content() or b""
-            if media_type.startswith("image/"):
-                self._resources[name.lower()] = (media_type, content)
-                self._resources[name.rsplit("/", 1)[-1].lower()] = (media_type, content)
+            if media_type.startswith("image/") and content:
+                self._resources[norm_name] = (media_type, content)
+                self._resources[base_name] = (media_type, content)
+                img_counter += 1
+                ext = Path(base_name).suffix or mimetypes.guess_extension(media_type) or ".img"
+                out_file = asset_root / f"res_{img_counter}{ext}"
+                try:
+                    out_file.write_bytes(content)
+                    file_uri = out_file.as_uri()
+                    self._asset_urls[norm_name] = file_uri
+                    self._asset_urls[base_name] = file_uri
+                except Exception:
+                    pass
+
                 if not cover_bytes:
                     item_id = (item.get_id() or "").lower()
                     if (
                         (cover_id and item_id == cover_id.lower())
-                        or "cover" in name.lower()
-                        or "portada" in name.lower()
+                        or "cover" in norm_name
+                        or "portada" in norm_name
                         or item.get_type() == ebooklib.ITEM_COVER
                     ):
                         cover_bytes = content
 
         if not cover_bytes:
-            # Fallback to first image if larger than 4KB
             for _, (_, raw) in self._resources.items():
                 if len(raw) > 4096:
                     cover_bytes = raw
                     break
 
-        # Build TOC href -> title map
-        toc_titles: dict[str, str] = {}
-        self._flatten_toc(book.toc, toc_titles)
+        # Flatten raw TOC entries with exact href, anchor, and nesting level
+        raw_toc_entries: list[tuple[str, str, str, int]] = []  # (title, norm_href, anchor, level)
+        self._flatten_toc_entries(book.toc, raw_toc_entries, level=0)
 
-        # Build spine chapters in reading order
+        toc_title_by_href: dict[str, str] = {}
+        for t_title, t_href, _t_anchor, _t_lvl in raw_toc_entries:
+            if t_href:
+                toc_title_by_href.setdefault(t_href, t_title)
+                toc_title_by_href.setdefault(t_href.rsplit("/", 1)[-1], t_title)
+
+        # Build spine chapters in exact reading order + track href -> chapter index mapping
         self._chapters = []
+        href_to_chap: dict[str, int] = {}
+
         spine_items = []
         for idref, _ in book.spine:
             item = book.get_item_with_id(idref)
@@ -122,34 +155,37 @@ class EpubEngine(BaseEngine):
 
         for idx, item in enumerate(spine_items):
             raw_html = item.get_content().decode("utf-8", errors="replace")
-            item_path = item.get_name().replace("\\", "/")
-            item_dir = posixpath.dirname(item_path)
+            item_path = urllib.parse.unquote(item.get_name()).replace("\\", "/")
+            norm_path = self._norm_href(item_path)
+            base_path = norm_path.rsplit("/", 1)[-1]
+            item_dir = posixpath.dirname(norm_path)
 
             soup = BeautifulSoup(raw_html, "html.parser")
-            # Strip scripts and external stylesheets that could clash with reader themes
             for tag in soup.find_all(["script", "link", "meta"]):
                 tag.decompose()
 
-            # Embed images as inline data URIs so chapters are 100% self-contained
+            # Point images to fast local file:// URIs (fallback to small data URI if needed)
             for img in soup.find_all(["img", "image"]):
                 attr = "src" if img.name == "img" else "xlink:href"
                 href = img.get(attr) or img.get("href") or ""
-                if not href or href.startswith("data:") or href.startswith("http"):
+                if not href or href.startswith("data:") or href.startswith("http") or href.startswith("file:"):
                     continue
-                resolved = posixpath.normpath(posixpath.join(item_dir, href.split("#")[0])).lstrip("/")
-                res = (
-                    self._resources.get(resolved.lower())
-                    or self._resources.get(href.split("#")[0].rsplit("/", 1)[-1].lower())
-                )
-                if res:
-                    mime, data = res
-                    b64 = base64.b64encode(data).decode("ascii")
+                target_href = urllib.parse.unquote(href.split("#")[0]).replace("\\", "/")
+                resolved = posixpath.normpath(posixpath.join(item_dir, target_href)).lstrip("/").lower()
+                target_base = resolved.rsplit("/", 1)[-1]
+
+                uri = self._asset_urls.get(resolved) or self._asset_urls.get(target_base)
+                if not uri:
+                    res = self._resources.get(resolved) or self._resources.get(target_base)
+                    if res:
+                        mime, data = res
+                        uri = f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
+                if uri:
                     if img.name == "image":
-                        # Convert SVG wrapper image to standard <img> for maximum compatibility
-                        new_img = soup.new_tag("img", src=f"data:{mime};base64,{b64}")
+                        new_img = soup.new_tag("img", src=uri)
                         img.replace_with(new_img)
                     else:
-                        img["src"] = f"data:{mime};base64,{b64}"
+                        img["src"] = uri
 
             # Remove hardcoded text/background colors from inline styles so dark/sepia themes work cleanly
             for el in soup.find_all(style=True):
@@ -164,11 +200,7 @@ class EpubEngine(BaseEngine):
             body = soup.body
             body_html = body.decode_contents() if body else str(soup)
 
-            # Determine chapter title
-            ch_title = (
-                toc_titles.get(item_path.lower())
-                or toc_titles.get(item_path.rsplit("/", 1)[-1].lower())
-            )
+            ch_title = toc_title_by_href.get(norm_path) or toc_title_by_href.get(base_path)
             if not ch_title:
                 heading = soup.find(["h1", "h2", "h3", "title"])
                 if heading and heading.get_text(strip=True):
@@ -177,10 +209,37 @@ class EpubEngine(BaseEngine):
                 ch_title = f"Sección {idx + 1}"
 
             if body_html.strip():
+                chap_idx = len(self._chapters)
                 self._chapters.append((ch_title, body_html))
+                href_to_chap[norm_path] = chap_idx
+                href_to_chap.setdefault(base_path, chap_idx)
 
         if not self._chapters:
             self._chapters = [("Contenido", "<p>Este archivo EPUB no contiene texto visible.</p>")]
+
+        # Build clean TOC directly from EPUB's real TOC (resolving exact spine index + #anchor!)
+        self._toc_entries = []
+        for t_title, t_href, t_anchor, t_lvl in raw_toc_entries:
+            base = t_href.rsplit("/", 1)[-1] if t_href else ""
+            chap_idx = href_to_chap.get(t_href)
+            if chap_idx is None and base:
+                chap_idx = href_to_chap.get(base)
+            if chap_idx is not None:
+                self._toc_entries.append(
+                    ChapterInfo(
+                        index=chap_idx,
+                        title=t_title,
+                        page_index=chap_idx,
+                        level=t_lvl,
+                        anchor=t_anchor,
+                    )
+                )
+
+        if not self._toc_entries:
+            self._toc_entries = [
+                ChapterInfo(index=i, title=ch_t, page_index=i, level=0, anchor="")
+                for i, (ch_t, _) in enumerate(self._chapters)
+            ]
 
         self.metadata = MetadataResult(
             title=title,
@@ -193,30 +252,39 @@ class EpubEngine(BaseEngine):
             cover_bytes=cover_bytes,
         )
 
-    def _flatten_toc(self, toc_nodes, out: dict[str, str]) -> None:
+    def _flatten_toc_entries(self, toc_nodes, out: list[tuple[str, str, str, int]], level: int = 0) -> None:
         for node in toc_nodes or []:
             if isinstance(node, tuple) and len(node) == 2:
                 section, children = node
                 href = getattr(section, "href", "") or ""
-                title = getattr(section, "title", "") or ""
+                title = (getattr(section, "title", "") or "").strip()
                 if href and title:
-                    clean = href.split("#")[0].replace("\\", "/").lower()
-                    out.setdefault(clean, title.strip())
-                    out.setdefault(clean.rsplit("/", 1)[-1], title.strip())
-                self._flatten_toc(children, out)
+                    anchor = urllib.parse.unquote(href.split("#", 1)[1]) if "#" in href else ""
+                    out.append((title, self._norm_href(href), anchor, level))
+                self._flatten_toc_entries(children, out, level=level + 1)
             else:
                 href = getattr(node, "href", "") or ""
-                title = getattr(node, "title", "") or ""
+                title = (getattr(node, "title", "") or "").strip()
                 if href and title:
-                    clean = href.split("#")[0].replace("\\", "/").lower()
-                    out.setdefault(clean, title.strip())
-                    out.setdefault(clean.rsplit("/", 1)[-1], title.strip())
+                    anchor = urllib.parse.unquote(href.split("#", 1)[1]) if "#" in href else ""
+                    out.append((title, self._norm_href(href), anchor, level))
+
+    def close(self) -> None:
+        if self._asset_dir is not None:
+            try:
+                self._asset_dir.cleanup()
+            except Exception:
+                pass
+            self._asset_dir = None
+        self._asset_urls.clear()
 
     def get_toc(self) -> list[ChapterInfo]:
-        return [
-            ChapterInfo(index=i, title=title, page_index=i)
-            for i, (title, _) in enumerate(self._chapters)
-        ]
+        return list(self._toc_entries)
+
+    def get_chapter_title(self, chapter_index: int) -> str:
+        if 0 <= chapter_index < len(self._chapters):
+            return self._chapters[chapter_index][0]
+        return f"Capítulo {chapter_index + 1}"
 
     def get_chapter_count(self) -> int:
         return len(self._chapters)

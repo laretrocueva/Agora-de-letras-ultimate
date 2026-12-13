@@ -25,8 +25,9 @@ class MetadataResult:
 class ChapterInfo:
     index: int
     title: str
-    page_index: int = 0  # Used by paged documents (PDF/Comics)
+    page_index: int = 0  # Used by paged documents (PDF/Comics) or spine index
     level: int = 0
+    anchor: str = ""     # Optional HTML fragment ID (#id) inside chapter
 
 
 @dataclass

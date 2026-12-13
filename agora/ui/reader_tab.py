@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
+import tempfile
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QEvent, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QImage, QKeySequence, QPixmap, QShortcut, QTransform
 from PySide6.QtWidgets import (
     QComboBox,
@@ -31,9 +33,11 @@ from PySide6.QtWidgets import (
 )
 
 try:
+    from PySide6.QtWebEngineCore import QWebEngineSettings
     from PySide6.QtWebEngineWidgets import QWebEngineView
     HAS_WEBENGINE = True
 except Exception:
+    QWebEngineSettings = None
     QWebEngineView = None
     HAS_WEBENGINE = False
 
@@ -88,7 +92,17 @@ class DocumentPane(QWidget):
         self.max_width = int(settings.get("reader_max_width", 860))
         self.text_align = settings.get("reader_text_align", "justify")
         self.bionic_mode = bool(settings.get("reader_bionic_mode", False))
+        self.paginated_mode = bool(settings.get("reader_paginated", True))
         self.warm_filter = int(settings.get("reader_warm_filter", 0))
+
+        # Reflowable pagination & local-file render state
+        self._render_dir = tempfile.TemporaryDirectory(prefix="agora_view_")
+        self._render_seq = 0
+        self._loaded_chapter: int | None = None
+        self._page_in_chapter = max(0, initial_page)
+        self._pages_in_chapter = 1
+        self._pending_page_in_chapter = max(0, initial_page)
+        self._pending_anchor = ""
 
         # Paged / Comic Pro state
         self.comic_layout = settings.get("comic_layout", "single")      # single | double | manga_rtl
@@ -118,6 +132,10 @@ class DocumentPane(QWidget):
             self.engine.close()
         except Exception:
             pass
+        try:
+            self._render_dir.cleanup()
+        except Exception:
+            pass
 
     def _effective_palette(self):
         key = self.reader_theme_key
@@ -144,22 +162,36 @@ class DocumentPane(QWidget):
         self.btn_toc.clicked.connect(self._toggle_toc)
         bar_lay.addWidget(self.btn_toc)
 
+        if self.engine.mode == "reflowable":
+            self.btn_prev_ch = QPushButton("⏮")
+            self.btn_prev_ch.setFixedWidth(32)
+            self.btn_prev_ch.setToolTip("Capítulo anterior")
+            self.btn_prev_ch.clicked.connect(self.go_prev_chapter)
+            bar_lay.addWidget(self.btn_prev_ch)
+
         self.btn_prev = QPushButton("◀")
         self.btn_prev.setFixedWidth(34)
-        self.btn_prev.setToolTip("Anterior (← / RePág)")
+        self.btn_prev.setToolTip("Página anterior (← / RePág)")
         self.btn_prev.clicked.connect(self.go_prev)
         bar_lay.addWidget(self.btn_prev)
 
         self.cmb_loc = QComboBox()
         self.cmb_loc.setMinimumWidth(140)
-        self.cmb_loc.setMaximumWidth(260)
+        self.cmb_loc.setMaximumWidth(250)
         bar_lay.addWidget(self.cmb_loc)
 
         self.btn_next = QPushButton("▶")
         self.btn_next.setFixedWidth(34)
-        self.btn_next.setToolTip("Siguiente (→ / AvPág)")
+        self.btn_next.setToolTip("Página siguiente (→ / AvPág / Espacio)")
         self.btn_next.clicked.connect(self.go_next)
         bar_lay.addWidget(self.btn_next)
+
+        if self.engine.mode == "reflowable":
+            self.btn_next_ch = QPushButton("⏭")
+            self.btn_next_ch.setFixedWidth(32)
+            self.btn_next_ch.setToolTip("Capítulo siguiente")
+            self.btn_next_ch.clicked.connect(self.go_next_chapter)
+            bar_lay.addWidget(self.btn_next_ch)
 
         if self.engine.mode == "reflowable":
             self._build_reflowable_controls(bar_lay)
@@ -212,6 +244,12 @@ class DocumentPane(QWidget):
         if self.engine.mode == "reflowable":
             if HAS_WEBENGINE:
                 self.web_view = QWebEngineView()
+                if QWebEngineSettings is not None:
+                    ws = self.web_view.settings()
+                    ws.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls, True)
+                    ws.setAttribute(QWebEngineSettings.WebAttribute.JavascriptEnabled, True)
+                self.web_view.titleChanged.connect(self._on_web_title_changed)
+                self.web_view.loadFinished.connect(self._on_web_load_finished)
                 self.text_browser = None
                 self.inner_split.addWidget(self.web_view)
             else:
@@ -283,6 +321,14 @@ class DocumentPane(QWidget):
             self.cmb_rtheme.setCurrentIndex(idx)
         self.cmb_rtheme.currentIndexChanged.connect(self._on_reader_theme_changed)
         bar_lay.addWidget(self.cmb_rtheme)
+
+        self.btn_paginated = QPushButton("📄 Paginado" if self.paginated_mode else "📜 Scroll")
+        self.btn_paginated.setObjectName("GhostButton")
+        self.btn_paginated.setCheckable(True)
+        self.btn_paginated.setChecked(self.paginated_mode)
+        self.btn_paginated.setToolTip("Alternar entre lectura paginada (página a página) y scroll continuo")
+        self.btn_paginated.clicked.connect(self._toggle_paginated)
+        bar_lay.addWidget(self.btn_paginated)
 
         self.btn_bionic = QPushButton("Biónica")
         self.btn_bionic.setObjectName("GhostButton")
@@ -358,13 +404,13 @@ class DocumentPane(QWidget):
         for ch in toc:
             indent = "  " * ch.level
             item = QListWidgetItem(f"{indent}{ch.title}")
-            item.setData(Qt.ItemDataRole.UserRole, (ch.index, ch.page_index))
+            item.setData(Qt.ItemDataRole.UserRole, (ch.index, ch.page_index, ch.anchor))
             self.toc_list.addItem(item)
 
         if self.engine.mode == "reflowable":
             count = self.engine.get_chapter_count()
             for i in range(count):
-                lbl = toc[i].title if i < len(toc) else f"Capítulo {i + 1}"
+                lbl = self.engine.get_chapter_title(i)
                 self.cmb_loc.addItem(f"{i + 1}/{count} · {lbl[:36]}", i)
             self.current_chapter = min(self.current_chapter, max(0, count - 1))
             self.cmb_loc.setCurrentIndex(self.current_chapter)
@@ -421,22 +467,97 @@ class DocumentPane(QWidget):
             "reader_max_width": self.max_width,
             "reader_text_align": self.text_align,
             "reader_warm_filter": self.warm_filter,
+            "reader_paginated": self.paginated_mode,
         })
-        full_html = build_reader_html_document(body, pal, cfg)
+        full_html = build_reader_html_document(body, pal, cfg, paginated=self.paginated_mode)
+        self._loaded_chapter = self.current_chapter
+
         if self.web_view is not None:
-            self.web_view.setHtml(full_html)
+            # Load via local temp HTML file to completely bypass Chromium's 2MB setHtml() limit!
+            self._render_seq += 1
+            html_file = Path(self._render_dir.name) / f"chapter_{self._render_seq}.html"
+            html_file.write_text(full_html, encoding="utf-8")
+            self.web_view.load(QUrl.fromLocalFile(str(html_file)))
         elif self.text_browser is not None:
             self.text_browser.setHtml(full_html)
 
         self.cmb_loc.blockSignals(True)
         self.cmb_loc.setCurrentIndex(self.current_chapter)
         self.cmb_loc.blockSignals(False)
+        self._highlight_active_toc_item()
+        self._update_reflowable_status()
 
-        pct = ((self.current_chapter + 1) / total) * 100.0
+    def _update_reflowable_status(self) -> None:
+        total_ch = max(1, self.engine.get_chapter_count())
+        pages_ch = max(1, self._pages_in_chapter)
+        cur_p = max(0, min(self._page_in_chapter, pages_ch - 1))
+        frac = (cur_p + 1) / pages_ch
+        pct = min(100.0, ((self.current_chapter + frac) / total_ch) * 100.0)
         ch_title = self.engine.get_chapter_title(self.current_chapter)
-        self.lbl_status_left.setText(f"{self.engine.metadata.title}  ·  {ch_title}")
-        self.lbl_status_right.setText(f"Cap. {self.current_chapter + 1}/{total}  ({pct:.0f}%)")
-        self.progress_changed.emit(self.current_chapter, 0, total, pct)
+        mode_tag = "Paginado" if self.paginated_mode else "Scroll"
+        self.lbl_status_left.setText(f"{self.engine.metadata.title}  ·  {ch_title}  [{mode_tag}]")
+        self.lbl_status_right.setText(
+            f"Pág. {cur_p + 1}/{pages_ch}  ·  Cap. {self.current_chapter + 1}/{total_ch}  ({pct:.0f}%)"
+        )
+        self.progress_changed.emit(self.current_chapter, cur_p, total_ch, pct)
+
+    def _highlight_active_toc_item(self) -> None:
+        for row in range(self.toc_list.count()):
+            it = self.toc_list.item(row)
+            data = it.data(Qt.ItemDataRole.UserRole)
+            if data and int(data[0]) == self.current_chapter:
+                self.toc_list.blockSignals(True)
+                self.toc_list.setCurrentRow(row)
+                self.toc_list.blockSignals(False)
+                break
+
+    def _on_web_load_finished(self, ok: bool) -> None:
+        if not ok or self.web_view is None:
+            return
+        anchor = self._pending_anchor
+        target_page = self._pending_page_in_chapter
+        self._pending_anchor = ""
+        self._pending_page_in_chapter = 0
+        if anchor:
+            js_anchor = json.dumps(anchor)
+            QTimer.singleShot(
+                70,
+                lambda a=js_anchor: self.web_view.page().runJavaScript(
+                    f"if (window.__agora) {{ window.__agora.recalc(false); window.__agora.goToAnchor({a}); }}"
+                ),
+            )
+        elif target_page != 0:
+            QTimer.singleShot(
+                70,
+                lambda p=target_page: self.web_view.page().runJavaScript(
+                    f"if (window.__agora) {{ window.__agora.recalc(false); window.__agora.goToPage({p}); }}"
+                ),
+            )
+
+    def _on_web_title_changed(self, title: str) -> None:
+        if not title:
+            return
+        if title.startswith("AGORA_STATE:"):
+            parts = title.split(":")
+            if len(parts) >= 3:
+                try:
+                    self._page_in_chapter = int(parts[1])
+                    self._pages_in_chapter = max(1, int(parts[2]))
+                    self._update_reflowable_status()
+                except ValueError:
+                    pass
+        elif title.startswith("AGORA_NEXT:"):
+            if self.current_chapter < self.engine.get_chapter_count() - 1:
+                self.current_chapter += 1
+                self._pending_page_in_chapter = 0
+                self._pending_anchor = ""
+                self._render_reflowable()
+        elif title.startswith("AGORA_PREV:"):
+            if self.current_chapter > 0:
+                self.current_chapter -= 1
+                self._pending_page_in_chapter = -1  # Land on LAST page of previous chapter!
+                self._pending_anchor = ""
+                self._render_reflowable()
 
     def _render_paged(self) -> None:
         total = self.engine.get_page_count()
@@ -522,9 +643,25 @@ class DocumentPane(QWidget):
             )
         return pix
 
+    def go_prev_chapter(self) -> None:
+        if self.engine.mode == "reflowable" and self.current_chapter > 0:
+            self.current_chapter -= 1
+            self._pending_page_in_chapter = 0
+            self._pending_anchor = ""
+            self._render_reflowable()
+
+    def go_next_chapter(self) -> None:
+        if self.engine.mode == "reflowable" and self.current_chapter < self.engine.get_chapter_count() - 1:
+            self.current_chapter += 1
+            self._pending_page_in_chapter = 0
+            self._pending_anchor = ""
+            self._render_reflowable()
+
     def go_prev(self) -> None:
         if self.engine.mode == "reflowable":
-            if self.current_chapter > 0:
+            if self.web_view is not None:
+                self.web_view.page().runJavaScript("if (window.__agora) window.__agora.prevPage();")
+            elif self.current_chapter > 0:
                 self.current_chapter -= 1
                 self._render_current()
         else:
@@ -536,7 +673,9 @@ class DocumentPane(QWidget):
 
     def go_next(self) -> None:
         if self.engine.mode == "reflowable":
-            if self.current_chapter < self.engine.get_chapter_count() - 1:
+            if self.web_view is not None:
+                self.web_view.page().runJavaScript("if (window.__agora) window.__agora.nextPage();")
+            elif self.current_chapter < self.engine.get_chapter_count() - 1:
                 self.current_chapter += 1
                 self._render_current()
         else:
@@ -550,9 +689,21 @@ class DocumentPane(QWidget):
                 self.current_page = total - 1
                 self._render_current()
 
-    def jump_to(self, chapter_idx: int, page_idx: int) -> None:
+    def jump_to(self, chapter_idx: int, page_idx: int, anchor: str = "") -> None:
         if self.engine.mode == "reflowable":
+            if (
+                anchor
+                and self._loaded_chapter == chapter_idx
+                and self.web_view is not None
+            ):
+                js_anchor = json.dumps(anchor)
+                self.web_view.page().runJavaScript(
+                    f"if (window.__agora) window.__agora.goToAnchor({js_anchor});"
+                )
+                return
             self.current_chapter = chapter_idx
+            self._pending_anchor = anchor
+            self._pending_page_in_chapter = 0
         else:
             self.current_page = page_idx
         self._render_current()
@@ -564,16 +715,30 @@ class DocumentPane(QWidget):
         self.toc_panel.setVisible(checked)
 
     def _on_toc_clicked(self, item: QListWidgetItem) -> None:
-        ch_idx, pg_idx = item.data(Qt.ItemDataRole.UserRole)
-        self.jump_to(ch_idx, pg_idx)
+        data = item.data(Qt.ItemDataRole.UserRole)
+        if not data:
+            return
+        ch_idx = int(data[0])
+        pg_idx = int(data[1])
+        anchor = str(data[2]) if len(data) > 2 else ""
+        self.jump_to(ch_idx, pg_idx, anchor=anchor)
 
     def _on_combo_loc_changed(self, idx: int) -> None:
         if idx < 0:
             return
         if self.engine.mode == "reflowable":
             self.current_chapter = idx
+            self._pending_page_in_chapter = 0
+            self._pending_anchor = ""
         else:
             self.current_page = idx
+        self._render_current()
+
+    def _toggle_paginated(self, checked: bool) -> None:
+        self.paginated_mode = checked
+        self.btn_paginated.setText("📄 Paginado" if checked else "📜 Scroll")
+        self.settings.set("reader_paginated", checked)
+        self._pending_page_in_chapter = 0
         self._render_current()
 
     def _adjust_font(self, delta: int) -> None:
@@ -1061,11 +1226,25 @@ class ReaderTab(QWidget):
             export_book_notes_markdown(self.db, self.book_id, Path(target))
             QMessageBox.information(self, "Exportado", f"Notas guardadas en:\n{target}")
 
+    def _safe_nav_next(self) -> None:
+        from PySide6.QtWidgets import QApplication
+        fw = QApplication.focusWidget()
+        if isinstance(fw, (QLineEdit, QPlainTextEdit)):
+            return
+        self.primary_pane.go_next()
+
+    def _safe_nav_prev(self) -> None:
+        from PySide6.QtWidgets import QApplication
+        fw = QApplication.focusWidget()
+        if isinstance(fw, (QLineEdit, QPlainTextEdit)):
+            return
+        self.primary_pane.go_prev()
+
     def _setup_shortcuts(self) -> None:
-        QShortcut(QKeySequence(Qt.Key.Key_Right), self, self.primary_pane.go_next)
-        QShortcut(QKeySequence(Qt.Key.Key_Left), self, self.primary_pane.go_prev)
-        QShortcut(QKeySequence(Qt.Key.Key_PageDown), self, self.primary_pane.go_next)
-        QShortcut(QKeySequence(Qt.Key.Key_PageUp), self, self.primary_pane.go_prev)
+        QShortcut(QKeySequence(Qt.Key.Key_Right), self, self._safe_nav_next)
+        QShortcut(QKeySequence(Qt.Key.Key_Left), self, self._safe_nav_prev)
+        QShortcut(QKeySequence(Qt.Key.Key_PageDown), self, self._safe_nav_next)
+        QShortcut(QKeySequence(Qt.Key.Key_PageUp), self, self._safe_nav_prev)
         QShortcut(QKeySequence("Ctrl+F"), self, lambda: self.primary_pane.ed_search.setFocus())
 
     def _start_reading_timer(self) -> None:

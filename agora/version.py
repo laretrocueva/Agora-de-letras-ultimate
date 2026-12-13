@@ -7,7 +7,7 @@ APP_NAME = "Ágora de Letras Ultimate"
 APP_SHORT_NAME = "Ágora de Letras"
 APP_SUBTITLE = "Biblioteca Universal · Libros, Cómics y Documentos"
 APP_AUTHOR = "Design by Plodi"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 APP_ID = "Plodi.AgoraDeLetras.Ultimate.1"
 
 if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):

@@ -518,8 +518,10 @@ def build_reader_html_document(
     body_html: str,
     palette: ThemePalette,
     settings: dict[str, Any],
+    *,
+    paginated: bool | None = None,
 ) -> str:
-    """Wrap reflowable chapter HTML in a luxurious editorial page with user typography."""
+    """Wrap reflowable chapter HTML in a luxurious editorial page with true pagination or scroll."""
     font_family = settings.get("reader_font_family", "Georgia")
     font_size = int(settings.get("reader_font_size", 18))
     line_height = float(settings.get("reader_line_height", 1.65))
@@ -529,6 +531,7 @@ def build_reader_html_document(
     p_spacing = int(settings.get("reader_paragraph_spacing", 12))
     indent = "1.6em" if settings.get("reader_first_line_indent", False) else "0"
     warm = int(settings.get("reader_warm_filter", 0))
+    use_paginated = bool(settings.get("reader_paginated", True)) if paginated is None else bool(paginated)
     warm_overlay = (
         f"body::after {{ content: ''; position: fixed; inset: 0; pointer-events: none; "
         f"background: rgba(255, 168, 60, {warm / 180.0:.3f}); z-index: 9999; }}"
@@ -536,10 +539,83 @@ def build_reader_html_document(
         else ""
     )
 
+    layout_css = (
+        f"""
+        html, body {{
+          height: 100%;
+          width: 100%;
+          overflow: hidden;
+        }}
+        #agora-viewport {{
+          position: fixed;
+          inset: 0;
+          overflow: hidden;
+          box-sizing: border-box;
+          display: flex;
+          justify-content: center;
+          align-items: stretch;
+        }}
+        #agora-frame {{
+          width: min(100vw, {max_width + margin_h * 2}px);
+          height: 100vh;
+          overflow: hidden;
+          box-sizing: border-box;
+          padding: 28px {margin_h}px 32px {margin_h}px;
+        }}
+        .agora-page {{
+          height: calc(100vh - 60px);
+          column-fill: auto;
+          column-gap: {max(48, margin_h * 2)}px;
+          column-width: calc(min(100vw, {max_width + margin_h * 2}px) - {margin_h * 2}px);
+          text-align: {align};
+          word-wrap: break-word;
+          overflow-wrap: break-word;
+          transition: transform 140ms ease-out;
+          will-change: transform;
+        }}
+        img {{
+          max-width: 100%;
+          max-height: calc(100vh - 96px);
+          width: auto;
+          height: auto;
+          object-fit: contain;
+          display: block;
+          margin: 12px auto;
+          border-radius: 6px;
+          break-inside: avoid;
+        }}
+        h1, h2, h3, h4 {{
+          break-after: avoid;
+        }}
+        """
+        if use_paginated
+        else f"""
+        .agora-page {{
+          max-width: {max_width}px;
+          margin: 0 auto;
+          padding: 36px {margin_h}px 72px {margin_h}px;
+          text-align: {align};
+          word-wrap: break-word;
+          overflow-wrap: break-word;
+        }}
+        img {{
+          max-width: 100%;
+          height: auto;
+          display: block;
+          margin: 16px auto;
+          border-radius: 6px;
+        }}
+        """
+    )
+
+    mode_flag = "true" if use_paginated else "false"
+    gap_px = max(48, margin_h * 2)
+
     return f"""<!DOCTYPE html>
 <html lang="es">
 <head>
 <meta charset="utf-8"/>
+<title>AGORA_READY</title>
 <style>
   html, body {{
     margin: 0;
@@ -552,25 +628,18 @@ def build_reader_html_document(
     -webkit-font-smoothing: antialiased;
   }}
   {warm_overlay}
-  .agora-page {{
-    max-width: {max_width}px;
-    margin: 0 auto;
-    padding: 36px {margin_h}px 72px {margin_h}px;
-    text-align: {align};
-    word-wrap: break-word;
-    overflow-wrap: break-word;
-  }}
+  {layout_css}
   h1, h2, h3, h4 {{
     color: {palette.accent};
     font-family: "{font_family}", Georgia, serif;
     text-align: left;
     line-height: 1.3;
-    margin-top: 1.4em;
-    margin-bottom: 0.6em;
+    margin-top: 1.2em;
+    margin-bottom: 0.55em;
   }}
-  h1 {{ font-size: 1.75em; border-bottom: 1px solid {palette.border}; padding-bottom: 0.3em; }}
-  h2 {{ font-size: 1.35em; }}
-  h3 {{ font-size: 1.15em; }}
+  h1 {{ font-size: 1.65em; border-bottom: 1px solid {palette.border}; padding-bottom: 0.28em; }}
+  h2 {{ font-size: 1.32em; }}
+  h3 {{ font-size: 1.12em; }}
   p {{
     margin-top: 0;
     margin-bottom: {p_spacing}px;
@@ -584,17 +653,11 @@ def build_reader_html_document(
     border-left: 3px solid {palette.accent};
     background-color: {palette.surface};
     padding: 10px 18px;
-    margin: 18px 0;
+    margin: 16px 0;
     border-radius: 0 8px 8px 0;
     font-style: italic;
     color: {palette.ink};
-  }}
-  img {{
-    max-width: 100%;
-    height: auto;
-    display: block;
-    margin: 16px auto;
-    border-radius: 6px;
+    break-inside: avoid;
   }}
   pre, code {{
     font-family: "Cascadia Code", Consolas, "Courier New", monospace;
@@ -614,12 +677,12 @@ def build_reader_html_document(
   }}
   .table-wrap {{
     overflow-x: auto;
-    margin: 16px 0;
+    margin: 14px 0;
   }}
   table.agora-table, table {{
     border-collapse: collapse;
     width: 100%;
-    margin: 16px 0;
+    margin: 14px 0;
     font-size: 0.9em;
     text-align: left;
   }}
@@ -651,8 +714,198 @@ def build_reader_html_document(
 </style>
 </head>
 <body>
-  <article class="agora-page">
-    {body_html}
-  </article>
+  <div id="agora-viewport">
+    <div id="agora-frame">
+      <article id="agora-page" class="agora-page">
+        {body_html}
+      </article>
+    </div>
+  </div>
+<script>
+(function() {{
+  const PAGINATED = {mode_flag};
+  const GAP = {gap_px};
+  const pageEl = document.getElementById('agora-page');
+  const frameEl = document.getElementById('agora-frame');
+  let curPage = 0;
+  let totalPages = 1;
+  let wheelLock = false;
+  let lastNavAt = 0;
+
+  function canNav() {{
+    const now = Date.now();
+    if (now - lastNavAt < 110) return false;
+    lastNavAt = now;
+    return true;
+  }}
+
+  function colWidth() {{
+    if (!frameEl) return Math.floor(Math.max(300, window.innerWidth - 64));
+    const cs = window.getComputedStyle(frameEl);
+    const padL = parseFloat(cs.paddingLeft) || 0;
+    const padR = parseFloat(cs.paddingRight) || 0;
+    return Math.floor(Math.max(200, frameEl.clientWidth - padL - padR));
+  }}
+
+  function stride() {{
+    return colWidth() + GAP;
+  }}
+
+  function recalc(preserveRatio) {{
+    if (!PAGINATED) {{
+      const vh = Math.max(1, window.innerHeight);
+      const docH = Math.max(vh, document.documentElement.scrollHeight);
+      totalPages = Math.max(1, Math.ceil(docH / vh));
+      curPage = Math.min(totalPages - 1, Math.floor((window.scrollY + 10) / vh));
+      notifyState();
+      return;
+    }}
+    const ratio = totalPages > 1 ? curPage / (totalPages - 1) : 0;
+    const cw = colWidth();
+    const s = cw + GAP;
+    pageEl.style.width = cw + 'px';
+    pageEl.style.columnWidth = cw + 'px';
+    pageEl.style.columnGap = GAP + 'px';
+    const sw = pageEl.scrollWidth;
+    totalPages = Math.max(1, Math.round((sw + GAP) / s));
+    if (preserveRatio) {{
+      curPage = Math.round(ratio * (totalPages - 1));
+    }}
+    curPage = Math.max(0, Math.min(curPage, totalPages - 1));
+    applyTransform();
+  }}
+
+  function applyTransform() {{
+    if (PAGINATED) {{
+      const s = stride();
+      pageEl.style.transform = 'translateX(' + (-curPage * s) + 'px)';
+    }}
+    notifyState();
+  }}
+
+  function notifyState() {{
+    document.title = 'AGORA_STATE:' + curPage + ':' + totalPages + ':' + Date.now();
+  }}
+
+  function goToPage(idx) {{
+    if (idx < 0) {{
+      curPage = Math.max(0, totalPages - 1);
+    }} else {{
+      curPage = Math.max(0, Math.min(idx, totalPages - 1));
+    }}
+    if (PAGINATED) {{
+      applyTransform();
+    }} else {{
+      window.scrollTo({{ top: curPage * window.innerHeight * 0.9, behavior: 'instant' }});
+      notifyState();
+    }}
+    return {{ page: curPage, total: totalPages }};
+  }}
+
+  function nextPage() {{
+    if (!canNav()) return {{ moved: true, page: curPage, total: totalPages }};
+    if (!PAGINATED) {{
+      const maxY = document.documentElement.scrollHeight - window.innerHeight;
+      if (window.scrollY < maxY - 12) {{
+        window.scrollBy({{ top: Math.round(window.innerHeight * 0.88), behavior: 'smooth' }});
+        setTimeout(() => recalc(false), 180);
+        return {{ moved: true, page: curPage, total: totalPages }};
+      }}
+      document.title = 'AGORA_NEXT:' + Date.now();
+      return {{ moved: false, page: curPage, total: totalPages }};
+    }}
+    if (curPage < totalPages - 1) {{
+      curPage += 1;
+      applyTransform();
+      return {{ moved: true, page: curPage, total: totalPages }};
+    }}
+    document.title = 'AGORA_NEXT:' + Date.now();
+    return {{ moved: false, page: curPage, total: totalPages }};
+  }}
+
+  function prevPage() {{
+    if (!canNav()) return {{ moved: true, page: curPage, total: totalPages }};
+    if (!PAGINATED) {{
+      if (window.scrollY > 12) {{
+        window.scrollBy({{ top: -Math.round(window.innerHeight * 0.88), behavior: 'smooth' }});
+        setTimeout(() => recalc(false), 180);
+        return {{ moved: true, page: curPage, total: totalPages }};
+      }}
+      document.title = 'AGORA_PREV:' + Date.now();
+      return {{ moved: false, page: curPage, total: totalPages }};
+    }}
+    if (curPage > 0) {{
+      curPage -= 1;
+      applyTransform();
+      return {{ moved: true, page: curPage, total: totalPages }};
+    }}
+    document.title = 'AGORA_PREV:' + Date.now();
+    return {{ moved: false, page: curPage, total: totalPages }};
+  }}
+
+  function goToAnchor(anchorId) {{
+    if (!anchorId) return;
+    const el = document.getElementById(anchorId) || document.querySelector('[name="' + CSS.escape(anchorId) + '"]');
+    if (!el) return;
+    if (!PAGINATED) {{
+      el.scrollIntoView({{ behavior: 'instant', block: 'start' }});
+      recalc(false);
+      return;
+    }}
+    // Reset transform to measure real column offset of target element
+    pageEl.style.transition = 'none';
+    pageEl.style.transform = 'translateX(0px)';
+    const baseLeft = pageEl.getBoundingClientRect().left;
+    const elLeft = el.getBoundingClientRect().left;
+    const relX = Math.max(0, elLeft - baseLeft);
+    const s = stride();
+    curPage = Math.max(0, Math.min(totalPages - 1, Math.floor((relX + 4) / s)));
+    pageEl.style.transform = 'translateX(' + (-curPage * s) + 'px)';
+    requestAnimationFrame(() => {{ pageEl.style.transition = 'transform 140ms ease-out'; }});
+    notifyState();
+  }}
+
+  window.__agora = {{
+    recalc,
+    goToPage,
+    nextPage,
+    prevPage,
+    goToAnchor,
+    getState: () => ({{ page: curPage, total: totalPages, paginated: PAGINATED }})
+  }};
+
+  window.addEventListener('resize', () => recalc(true));
+  window.addEventListener('load', () => setTimeout(() => recalc(false), 40));
+
+  // Mouse wheel page turning in Paginated mode
+  if (PAGINATED) {{
+    window.addEventListener('wheel', (e) => {{
+      if (e.ctrlKey) return;
+      e.preventDefault();
+      if (wheelLock) return;
+      wheelLock = true;
+      if (e.deltaY > 0 || e.deltaX > 0) nextPage();
+      else if (e.deltaY < 0 || e.deltaX < 0) prevPage();
+      setTimeout(() => {{ wheelLock = false; }}, 140);
+    }}, {{ passive: false }});
+  }} else {{
+    window.addEventListener('scroll', () => recalc(false), {{ passive: true }});
+  }}
+
+  // Keyboard navigation inside WebEngine focus
+  window.addEventListener('keydown', (e) => {{
+    if (e.key === 'ArrowRight' || e.key === 'PageDown' || (e.key === ' ' && !e.shiftKey)) {{
+      e.preventDefault();
+      nextPage();
+    }} else if (e.key === 'ArrowLeft' || e.key === 'PageUp' || (e.key === ' ' && e.shiftKey)) {{
+      e.preventDefault();
+      prevPage();
+    }}
+  }});
+
+  // Initial layout calculation
+  setTimeout(() => recalc(false), 20);
+}})();
+</script>
 </body>
 </html>"""
